@@ -12,8 +12,21 @@ from frappe import _
 from frappe.utils import cint
 
 from .config import StoreConfig, legacy_store_name
-from .constants import ADDRESS_ID_FIELD, CUSTOMER_ID_FIELD, CUSTOMER_MAP_DOCTYPE
+from .constants import (
+	ADDRESS_ID_FIELD,
+	CONSENT_SUBSCRIBED,
+	CONSENT_UNSUBSCRIBED,
+	CUSTOMER_ID_FIELD,
+	CUSTOMER_MAP_DOCTYPE,
+	MARKETING_CONSENT_FIELD,
+	MARKETING_CONSENT_ON_FIELD,
+	MARKETING_CUSTOMER_FIELD,
+	MARKETING_OPT_IN_LEVEL_FIELD,
+	MARKETING_SOURCE_FIELD,
+	MARKETING_UNSUBSCRIBE_SOURCE,
+)
 from .exceptions import ShopifyRetryableError
+from .payloads import consent_from_payload
 from .utils import normalize_phone
 
 
@@ -191,6 +204,10 @@ def _ensure_customer_locked(cfg, company_cfg, order, customer_payload, shopify_c
 	if existing:
 		if cfg.pull_customers:
 			update_addresses(cfg, existing, order)
+		# Consent is not frozen at contact creation: a customer can subscribe or
+		# unsubscribe long after their first order, and only a fresh payload
+		# knows about it.
+		sync_marketing_consent(cfg, existing, customer_payload, run=run)
 		return existing
 
 	if not shopify_customer_id:
@@ -207,6 +224,7 @@ def _ensure_customer_locked(cfg, company_cfg, order, customer_payload, shopify_c
 	if cfg.pull_customers:
 		update_addresses(cfg, customer, order)
 		ensure_contact(cfg, customer, customer_payload)
+	sync_marketing_consent(cfg, customer, customer_payload, run=run)
 	return customer
 
 
@@ -414,6 +432,211 @@ def _has_contact(customer: str) -> bool:
 		(customer,),
 	)
 	return bool(rows)
+
+
+# ---------------------------------------------------------------------------
+# Marketing consent
+# ---------------------------------------------------------------------------
+def sync_marketing_consent(cfg: StoreConfig, customer, payload: dict, run=None):
+	"""Mirror Shopify's marketing consent onto the Customer and the Email Group.
+
+	Called on **every** order sync, not only when a contact is created. The
+	original behaviour captured `accepts_marketing` once, at contact creation,
+	and then never looked again — so anyone who subscribed or unsubscribed
+	after their first order stayed wrong forever.
+
+	Shopify remains the source of truth. This writes only the mirror: the
+	`custom_marketing_*` fields, membership of the store's subscriber
+	`Email Group`, the global `Email Unsubscribe` block, and the legacy
+	`Contact.unsubscribed` flag.
+
+	Returns the stored state, or `None` when the payload carried no consent
+	information (or the feature is switched off for this store).
+	"""
+	if not cfg.sync_marketing_consent:
+		return None
+
+	consent = consent_from_payload(payload)
+	if consent is None:
+		return None
+
+	state = consent["state"]
+
+	if _write_consent_fields(cfg, customer, consent) and run:
+		run.bump("consent_updated")
+
+	email = customer_email(customer, payload)
+
+	membership = _sync_group_member(cfg, customer, email, state)
+	if membership and run:
+		run.bump("subscribers_added" if membership == "added" else "subscribers_removed")
+
+	if _sync_unsubscribe(cfg, email, state) and run:
+		run.bump("unsubscribe_written")
+
+	_sync_contact_flag(cfg, customer, state)
+	return state
+
+
+def _write_consent_fields(cfg, customer, consent) -> bool:
+	"""Store the mirror on the Customer. True when something actually changed."""
+	if cfg.dry_run:
+		return False
+
+	meta = frappe.get_meta("Customer")
+	values = {
+		MARKETING_CONSENT_FIELD: consent["state"],
+		MARKETING_CONSENT_ON_FIELD: consent["consent_on"],
+		MARKETING_OPT_IN_LEVEL_FIELD: consent["opt_in_level"],
+		MARKETING_SOURCE_FIELD: f"Shopify ({cfg.name})",
+	}
+	values = {field: value for field, value in values.items() if value is not None and meta.has_field(field)}
+	if not values:
+		# The app is installed but `after_migrate` has not created the fields yet.
+		return False
+
+	current = frappe.db.get_value("Customer", customer.name, list(values), as_dict=True) or {}
+	changed = {
+		field: value for field, value in values.items() if str(current.get(field) or "") != str(value or "")
+	}
+	if not changed:
+		return False
+
+	# `update_modified=False`: consent follows Shopify, so it must not bump the
+	# Customer's `modified` timestamp every time an order is re-synced.
+	frappe.db.set_value("Customer", customer.name, changed, update_modified=False)
+	return True
+
+
+def customer_email(customer, payload) -> str | None:
+	"""The address to put on the list.
+
+	`Customer.email_id` is empty on most of this site's records — the
+	historical import left the address on the Contact — so fall through to the
+	customer's primary contact address rather than silently skipping them.
+	"""
+	email = (payload.get("email") or customer.get("email_id") or "").strip()
+	if email:
+		return email.lower()
+
+	contacts = frappe.get_all(
+		"Dynamic Link",
+		filters={"link_doctype": "Customer", "link_name": customer.name, "parenttype": "Contact"},
+		pluck="parent",
+	)
+	for contact in contacts:
+		email = (
+			frappe.db.get_value("Contact Email", {"parent": contact, "is_primary": 1}, "email_id")
+			or frappe.db.get_value("Contact Email", {"parent": contact}, "email_id")
+			or ""
+		).strip()
+		if email:
+			return email.lower()
+	return None
+
+
+def _sync_group_member(cfg, customer, email, state):
+	"""Add or drop the address in the store's subscriber `Email Group`.
+
+	Rows are only **created** for `Subscribed`. Someone who leaves keeps their
+	row with `unsubscribed = 1` rather than being deleted, so the history (and
+	the link to the Customer) survives, and `Newsletter` — which filters on
+	`unsubscribed = 0` — will not mail them.
+	"""
+	group = cfg.marketing_email_group
+	if not group or not email or cfg.dry_run:
+		return None
+
+	subscribed = 1 if state == CONSENT_SUBSCRIBED else 0
+	name = frappe.db.get_value("Email Group Member", {"email_group": group, "email": email}, "name")
+
+	if not name:
+		if not subscribed:
+			return None
+		member = frappe.get_doc(
+			{
+				"doctype": "Email Group Member",
+				"email_group": group,
+				"email": email,
+				"unsubscribed": 0,
+			}
+		)
+		if frappe.get_meta("Email Group Member").has_field(MARKETING_CUSTOMER_FIELD):
+			member.set(MARKETING_CUSTOMER_FIELD, customer.name)
+		member.insert(ignore_permissions=True)
+		_refresh_group_total(group)
+		return "added"
+
+	if cint(frappe.db.get_value("Email Group Member", name, "unsubscribed")) == 1 - subscribed:
+		return None  # already in the wanted state
+
+	frappe.db.set_value(
+		"Email Group Member", name, "unsubscribed", 1 - subscribed, update_modified=False
+	)
+	_refresh_group_total(group)
+	return "added" if subscribed else "removed"
+
+
+def _refresh_group_total(group):
+	total = frappe.db.count("Email Group Member", {"email_group": group, "unsubscribed": 0})
+	if cint(frappe.db.get_value("Email Group", group, "total_subscribers")) != cint(total):
+		frappe.db.set_value("Email Group", group, "total_subscribers", total, update_modified=False)
+
+
+def _sync_unsubscribe(cfg, email, state):
+	"""Block an unsubscribed address globally, and lift only *our* own block.
+
+	A block a human (or an ERPNext unsubscribe link) created is never removed:
+	that signal outranks a Shopify checkbox.
+	"""
+	if not email or cfg.dry_run:
+		return None
+
+	existing = frappe.db.get_value(
+		"Email Unsubscribe",
+		{"email": email},
+		["name", "reference_doctype", "reference_name"],
+		as_dict=True,
+	)
+
+	if state == CONSENT_UNSUBSCRIBED:
+		if existing:
+			return None
+		frappe.get_doc(
+			{
+				"doctype": "Email Unsubscribe",
+				"email": email,
+				"global_unsubscribe": 1,
+				"reference_doctype": MARKETING_UNSUBSCRIBE_SOURCE,
+				"reference_name": cfg.name,
+			}
+		).insert(ignore_permissions=True)
+		return "blocked"
+
+	if (
+		existing
+		and existing.get("reference_doctype") == MARKETING_UNSUBSCRIBE_SOURCE
+		and existing.get("reference_name") == cfg.name
+	):
+		frappe.delete_doc("Email Unsubscribe", existing.get("name"), ignore_permissions=True, force=True)
+		return "unblocked"
+	return None
+
+
+def _sync_contact_flag(cfg, customer, state):
+	"""Keep the legacy `Contact.unsubscribed` flag in step with the consent."""
+	if cfg.dry_run:
+		return
+
+	unsubscribed = 0 if state == CONSENT_SUBSCRIBED else 1
+	contacts = frappe.get_all(
+		"Dynamic Link",
+		filters={"link_doctype": "Customer", "link_name": customer.name, "parenttype": "Contact"},
+		pluck="parent",
+	)
+	for contact in contacts:
+		if cint(frappe.db.get_value("Contact", contact, "unsubscribed")) != unsubscribed:
+			frappe.db.set_value("Contact", contact, "unsubscribed", unsubscribed, update_modified=False)
 
 
 # ---------------------------------------------------------------------------

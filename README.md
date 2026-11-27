@@ -222,6 +222,44 @@ Turning a master switch on does **not** automatically turn sub-features on
 except the pull defaults above; invoice / delivery-note / cancellation are
 always opt-in.
 
+### 3.5 Marketing consent (subscriber list)
+
+Shopify owns marketing consent; ERPNext keeps a mirror so the customer book
+can be used without leaving the desk. On **every** order sync (not only when a
+contact is first created) the app reads the customer's
+`email_marketing_consent` — falling back to the legacy `accepts_marketing` +
+`marketing_opt_in_level` that ship on the order's embedded customer — and
+writes:
+
+| Where | What |
+|---|---|
+| `Customer.custom_marketing_consent` | `Subscribed` / `Pending` / `Not Subscribed` / `Unsubscribed` |
+| `Customer.custom_marketing_consent_on` | Shopify's `consent_updated_at` |
+| `Customer.custom_marketing_opt_in_level` | `single_opt_in` / `confirmed_opt_in` |
+| `Customer.custom_marketing_source` | which store it came from |
+| `Email Group Member` | membership of the store's **Subscriber Email Group** |
+| `Email Unsubscribe` | a global block for `Unsubscribed` |
+| `Contact.unsubscribed` | the legacy flag, kept in step |
+
+Rules that are not negotiable:
+
+* Only `Subscribed` puts an address on the list. `Pending` (double opt-in not
+  confirmed) and `Not Subscribed` never do.
+* A payload with **no** consent fields writes nothing — a thin payload must
+  never erase a state an earlier, richer one stored. The same goes for
+  `accepts_marketing: null`.
+* Leaving keeps the `Email Group Member` row with `unsubscribed = 1` instead of
+  deleting it, so history and the customer link survive.
+* A resubscribe lifts only a block **this app** created (`reference_doctype =
+  Shopify Store`). A block a human or an ERPNext unsubscribe link created is
+  never removed.
+
+Set **Subscriber Email Group** on the store to point at the `Email Group` that
+should receive the list, and use `api.backfill_marketing_consent` once to
+populate history — it pages `/customers.json` (250 per request) so a few
+thousand customers cost a handful of calls. `dry_run=1` reports the state
+distribution without writing.
+
 ---
 
 ## 4. What runs, and when
@@ -328,6 +366,7 @@ https://<site>/api/method/shopify_integration.webhook.receive/<store>/<webhook_k
 | `shopify_integration.api.push_inventory(store)` | forced stock push |
 | `shopify_integration.api.push_item(item_code, store?)` | push one item |
 | `shopify_integration.api.push_customer(customer, store?)` | push one customer |
+| `shopify_integration.api.backfill_marketing_consent(store, dry_run, limit)` | mirror the whole Shopify customer book's marketing consent |
 | `shopify_integration.api.replay_webhook(log_name)` | re-run a stored payload |
 | `shopify_integration.api.picker_stores()` | enabled stores for the picker |
 | `shopify_integration.api.search_catalogue(store, term, mode, status, refresh)` | products / flattened variants for the desk picker (10-minute cache) |

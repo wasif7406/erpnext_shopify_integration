@@ -327,6 +327,89 @@ def push_customer(customer, store=None):
 
 
 # ---------------------------------------------------------------------------
+# Marketing consent backfill
+# ---------------------------------------------------------------------------
+@frappe.whitelist()
+def backfill_marketing_consent(store, dry_run=1, limit=None):
+	"""Pull the whole Shopify customer book's consent into ERPNext, once.
+
+	`customers.json` returns 250 customers per page *with* their
+	`email_marketing_consent`, so the entire book costs a handful of requests
+	rather than one call per customer. Only consent is written: a Shopify
+	customer with no ERPNext record is counted and reported, never created —
+	creating customers is the order import's job.
+
+	Run with `dry_run=1` first; it reports the state distribution and what
+	would happen without writing anything.
+	"""
+	from .customer import customer_email, find_customer, sync_marketing_consent
+	from .payloads import consent_from_payload
+
+	_check_store_permission(store)
+	cfg = StoreConfig(store)
+	if not cfg.sync_marketing_consent:
+		frappe.throw(_("Marketing consent sync is switched off for this store."))
+	if not cfg.marketing_email_group:
+		frappe.throw(_("Set a Subscriber Email Group on the store first."))
+
+	dry_run = cint(dry_run)
+	wanted = cint(limit) or None
+	result = {
+		"store": cfg.name,
+		"dry_run": dry_run,
+		"customers_seen": 0,
+		"matched": 0,
+		"missing_in_erpnext": 0,
+		"no_consent_field": 0,
+		"states": {},
+		"members_added": 0,
+		"members_removed": 0,
+		"unsubscribed": 0,
+	}
+	if dry_run:
+		# The helpers honour `cfg.dry_run`, so nothing is written anywhere.
+		cfg.dry_run = True
+
+	client = ShopifyClient(cfg, budget=RequestBudget(cfg.request_budget))
+	for payload in client.paginate("customers.json", "customers"):
+		if wanted and result["customers_seen"] >= wanted:
+			break
+		result["customers_seen"] += 1
+
+		consent = consent_from_payload(payload)
+		if not consent:
+			result["no_consent_field"] += 1
+			continue
+		state = consent["state"]
+		result["states"][state] = cint(result["states"].get(state)) + 1
+
+		customer = find_customer(cfg, payload.get("id"), payload=payload)
+		if not customer:
+			result["missing_in_erpnext"] += 1
+			continue
+		result["matched"] += 1
+
+		email = customer_email(customer, payload)
+		already = bool(
+			email
+			and frappe.db.exists(
+				"Email Group Member", {"email_group": cfg.marketing_email_group, "email": email}
+			)
+		)
+		sync_marketing_consent(cfg, customer, payload)
+
+		if state == constants.CONSENT_SUBSCRIBED and not already:
+			result["members_added"] += 1
+		elif state != constants.CONSENT_SUBSCRIBED and already:
+			result["members_removed"] += 1
+		if state == constants.CONSENT_UNSUBSCRIBED:
+			result["unsubscribed"] += 1
+
+	result["requests_made"] = client.budget.spent
+	return result
+
+
+# ---------------------------------------------------------------------------
 # Webhook replay
 # ---------------------------------------------------------------------------
 @frappe.whitelist()

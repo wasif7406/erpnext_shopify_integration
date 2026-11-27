@@ -6,7 +6,7 @@ Anything that can differ per shop or per ERPNext company belongs in
 
 # Bumped whenever we need to prove which code a site is actually running; call
 # `shopify_integration.api.health` after a deploy and compare.
-BUILD = "2026-11-10.4"
+BUILD = "2026-11-28.1"
 
 APP = "shopify_integration"
 MODULE = "Shopify Integration"
@@ -150,3 +150,46 @@ FULFILLMENT_STATUSES = ["", "partial", "fulfilled", "restocked"]
 
 # Default log retention.
 LOG_RETENTION_DAYS = 90
+
+# ---------------------------------------------------------------------------
+# Marketing consent (Shopify subscriber list -> ERPNext Email Group)
+# ---------------------------------------------------------------------------
+# Shopify's `email_marketing_consent.state` has four values. They are mirrored
+# 1:1 onto a Select so nothing is lost, and so `Pending` (double opt-in not yet
+# confirmed) can be told apart from `Not Subscribed` — the two look identical
+# through the legacy `accepts_marketing` boolean, and only one of them means
+# "waiting for the customer to click confirm".
+CONSENT_SUBSCRIBED = "Subscribed"
+CONSENT_PENDING = "Pending"
+CONSENT_NOT_SUBSCRIBED = "Not Subscribed"
+CONSENT_UNSUBSCRIBED = "Unsubscribed"
+
+MARKETING_CONSENT_OPTIONS = [
+	CONSENT_SUBSCRIBED,
+	CONSENT_PENDING,
+	CONSENT_NOT_SUBSCRIBED,
+	CONSENT_UNSUBSCRIBED,
+]
+
+# Only `SUBSCRIBED` puts an address on the list. `PENDING` and
+# `NOT_SUBSCRIBED` mean "no consent yet", so they must never be mailed.
+SHOPIFY_CONSENT_STATES = {
+	"SUBSCRIBED": CONSENT_SUBSCRIBED,
+	"PENDING": CONSENT_PENDING,
+	"NOT_SUBSCRIBED": CONSENT_NOT_SUBSCRIBED,
+	"UNSUBSCRIBED": CONSENT_UNSUBSCRIBED,
+}
+
+# Fieldnames are `custom_*` because ERPNext ships none of this natively. They
+# are created by `fields.ensure_custom_fields()` and are never renamed: the
+# consent itself lives in Shopify, these are only the mirror.
+MARKETING_SECTION_FIELD = "custom_marketing_section"
+MARKETING_CONSENT_FIELD = "custom_marketing_consent"
+MARKETING_CONSENT_ON_FIELD = "custom_marketing_consent_on"
+MARKETING_OPT_IN_LEVEL_FIELD = "custom_marketing_opt_in_level"
+MARKETING_SOURCE_FIELD = "custom_marketing_source"
+MARKETING_CUSTOMER_FIELD = "custom_customer"
+
+# `Email Unsubscribe` rows written by this app carry this reference, so a later
+# resubscribe can lift *our* block without touching one a human created.
+MARKETING_UNSUBSCRIBE_SOURCE = STORE_DOCTYPE

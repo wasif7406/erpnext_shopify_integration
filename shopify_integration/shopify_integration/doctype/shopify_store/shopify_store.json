@@ -43,6 +43,10 @@
   "last_order_sync_on",
   "last_run_on",
   "last_run_result",
+  "section_break_marketing",
+  "pull_marketing_consent",
+  "column_break_marketing",
+  "marketing_email_group",
   "section_break_push",
   "push_items",
   "push_item_updates",
@@ -572,11 +576,34 @@
    "fieldtype": "Datetime",
    "label": "Pull Orders Since",
    "description": "Hard cutoff for NEW orders only: orders created before this timestamp are not imported. Orders that already exist are still refreshed (status, edits, cancellations). Empty = no limit."
+  },
+  {
+   "fieldname": "section_break_marketing",
+   "fieldtype": "Section Break",
+   "label": "Marketing Consent"
+  },
+  {
+   "fieldname": "pull_marketing_consent",
+   "fieldtype": "Check",
+   "label": "Mirror Marketing Consent",
+   "default": "1",
+   "description": "Mirror each customer's Shopify marketing consent onto the Customer and the store's subscriber Email Group. Shopify stays the source of truth."
+  },
+  {
+   "fieldname": "column_break_marketing",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "marketing_email_group",
+   "fieldtype": "Link",
+   "label": "Subscriber Email Group",
+   "options": "Email Group",
+   "description": "Email Group that receives addresses whose Shopify consent is Subscribed. Leave empty to keep consent on the Customer only."
   }
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-11-04 10:00:00.000000",
+ "modified": "2026-11-28 10:00:00.000000",
  "modified_by": "Administrator",
  "module": "Shopify Integration",
  "name": "Shopify Store",

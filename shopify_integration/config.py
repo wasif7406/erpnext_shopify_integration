@@ -165,6 +165,13 @@ class StoreConfig:
 		self.create_delivery_note = bool(cint(store.create_delivery_note))
 		self.cancel_sales_order = bool(cint(store.cancel_sales_order))
 
+		# Marketing consent mirroring. A missing field (the site has not
+		# migrated yet) means "on", so upgrading starts mirroring without
+		# anyone having to tick a box.
+		consent_toggle = store.get("pull_marketing_consent")
+		self.sync_marketing_consent = True if consent_toggle is None else bool(cint(consent_toggle))
+		self.marketing_email_group = store.get("marketing_email_group") or None
+
 		self.push_items = bool(cint(store.push_items))
 		self.push_item_updates = bool(cint(store.push_item_updates))
 		self.push_variants = bool(cint(store.push_variants))

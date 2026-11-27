@@ -20,6 +20,13 @@ from .constants import (
 	ITEM_DISCOUNT_FIELD,
 	ITEM_LINE_ID_FIELD,
 	ITEM_SELLING_RATE_FIELD,
+	MARKETING_CONSENT_FIELD,
+	MARKETING_CONSENT_ON_FIELD,
+	MARKETING_CONSENT_OPTIONS,
+	MARKETING_CUSTOMER_FIELD,
+	MARKETING_OPT_IN_LEVEL_FIELD,
+	MARKETING_SECTION_FIELD,
+	MARKETING_SOURCE_FIELD,
 	ORDER_ID_FIELD,
 	ORDER_NUMBER_FIELD,
 	ORDER_STATUS_FIELD,
@@ -196,6 +203,57 @@ ITEM_MAP_FIELDS = [
 ]
 
 
+# The consent mirror. Created only when missing, so a site that already has
+# these fields (hand-added before the app owned them) keeps its own layout.
+MARKETING_FIELDS = {
+	"Customer": [
+		{
+			"fieldname": MARKETING_SECTION_FIELD,
+			"label": "Marketing Consent",
+			"fieldtype": "Section Break",
+			"insert_after": "payment_terms",
+		},
+		{
+			"fieldname": MARKETING_CONSENT_FIELD,
+			"label": "Marketing Consent",
+			"fieldtype": "Select",
+			"options": "\n".join(MARKETING_CONSENT_OPTIONS),
+			"insert_after": MARKETING_SECTION_FIELD,
+			"in_standard_filter": 1,
+			"description": "Mirrored from Shopify on every order sync; Shopify is the source of truth.",
+		},
+		{
+			"fieldname": MARKETING_CONSENT_ON_FIELD,
+			"label": "Consent Updated On",
+			"fieldtype": "Datetime",
+			"insert_after": MARKETING_CONSENT_FIELD,
+		},
+		{
+			"fieldname": MARKETING_OPT_IN_LEVEL_FIELD,
+			"label": "Opt-In Level",
+			"fieldtype": "Data",
+			"insert_after": MARKETING_CONSENT_ON_FIELD,
+			"description": "Shopify's opt_in_level: single_opt_in or confirmed_opt_in.",
+		},
+		{
+			"fieldname": MARKETING_SOURCE_FIELD,
+			"label": "Consent Source",
+			"fieldtype": "Data",
+			"insert_after": MARKETING_OPT_IN_LEVEL_FIELD,
+		},
+	],
+	"Email Group Member": [
+		{
+			"fieldname": MARKETING_CUSTOMER_FIELD,
+			"label": "Customer",
+			"fieldtype": "Link",
+			"options": "Customer",
+			"insert_after": "email",
+		},
+	],
+}
+
+
 def ensure_custom_fields():
 	"""Create only the fields that are missing. Never updates existing ones."""
 	created = []
@@ -224,6 +282,12 @@ def ensure_custom_fields():
 	for spec in ITEM_MAP_FIELDS:
 		if _ensure("Shopify Item Map", dict(spec)):
 			created.append(f"Shopify Item Map-{spec['fieldname']}")
+
+	for doctype, specs in MARKETING_FIELDS.items():
+		for spec in specs:
+			spec = {key: value for key, value in spec.items() if value is not None}
+			if _ensure(doctype, spec):
+				created.append(f"{doctype}-{spec['fieldname']}")
 
 	frappe.clear_cache()
 	return created

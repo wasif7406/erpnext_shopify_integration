@@ -13,7 +13,14 @@ import hmac
 import re
 from zoneinfo import ZoneInfo
 
-from .constants import RETRY_BASE_MINUTES, RETRY_MAX_MINUTES, SKIPPED_RETRY_MINUTES
+from .constants import (
+	CONSENT_NOT_SUBSCRIBED,
+	CONSENT_SUBSCRIBED,
+	RETRY_BASE_MINUTES,
+	RETRY_MAX_MINUTES,
+	SHOPIFY_CONSENT_STATES,
+	SKIPPED_RETRY_MINUTES,
+)
 
 # Shopify timestamps look like `2026-09-27T16:29:59+0500` (no colon in the
 # offset). Frappe's Datetime column wants `2026-09-27 16:29:59`.
@@ -227,3 +234,50 @@ def valid_shopify_signature(body: bytes, signature: str, secret: str) -> bool:
 		return hmac.compare_digest(digest, signature.encode("utf-8"))
 	except Exception:
 		return False
+
+
+def _truthy(value) -> bool:
+	"""`true` from the API, `"true"` from a CSV export."""
+	if isinstance(value, str):
+		return value.strip().lower() in ("1", "true", "yes", "y")
+	return bool(value)
+
+
+def consent_from_payload(payload: dict):
+	"""Normalise Shopify's marketing consent into the four ERPNext states.
+
+	Prefers the modern `email_marketing_consent` object, which carries `state`,
+	`opt_in_level` and `consent_updated_at`. Falls back to the legacy
+	`accepts_marketing` boolean plus `marketing_opt_in_level`, which is what the
+	customer embedded in an order payload usually provides. The boolean cannot
+	express `PENDING`, so under the fallback an unconfirmed double opt-in is
+	recorded as `Not Subscribed` — never as subscribed.
+
+	Returns `None` when the payload carries no consent information at all. That
+	distinction is the safety rail: an order without consent fields must never
+	erase a state stored by an earlier, richer payload.
+	"""
+	payload = payload or {}
+	consent = payload.get("email_marketing_consent") or {}
+
+	state = str(consent.get("state") or "").strip().upper()
+	opt_in_level = consent.get("opt_in_level") or payload.get("marketing_opt_in_level")
+	consent_on = consent.get("consent_updated_at") or payload.get("accepts_marketing_updated_at")
+
+	if state in SHOPIFY_CONSENT_STATES:
+		return {
+			"state": SHOPIFY_CONSENT_STATES[state],
+			"consent_on": normalize_datetime(consent_on),
+			"opt_in_level": str(opt_in_level or "").strip()[:140] or None,
+		}
+
+	if payload.get("accepts_marketing") is None:
+		# Missing *or* null: no evidence either way, so store nothing rather
+		# than overwriting a state with a guess.
+		return None
+
+	return {
+		"state": CONSENT_SUBSCRIBED if _truthy(payload.get("accepts_marketing")) else CONSENT_NOT_SUBSCRIBED,
+		"consent_on": normalize_datetime(consent_on),
+		"opt_in_level": str(opt_in_level or "").strip()[:140] or None,
+	}
