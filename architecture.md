@@ -216,13 +216,20 @@ Fallbacks never cross a company boundary.
    fetched once and Items are created;
 5. build the Sales Order: net rates (discounts and included tax removed),
    `Actual` tax rows from the store/company mapping, dummy price list and tax
-   category, currency conversion when needed;
+   category, currency conversion when needed, and the merchant's `order.note`
+   into `custom_shopify_note`;
 6. submit and commit;
 7. run opt-in downstream steps: invoice when paid and enabled; delivery notes
    for fulfillments when enabled; cancellation when cancelled and enabled.
 
 A line without an item and `pull_products` off fails the whole order with the
 missing SKU: a partial order would silently change the customer's invoice.
+
+`refresh_existing` (every webhook/poll for an order that already exists) re-copies
+the status and the note. The note is normally typed *after* the order is placed,
+so a create-only copy would be empty forever; the field is only written when it
+changed, and the change is also recorded as a timeline comment. `note_attributes`
+and `customer.note` are deliberately not synced.
 
 ### 7.2 Pull: invoice
 

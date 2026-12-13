@@ -14,12 +14,14 @@ from .config import StoreConfig, config, naming_series, warehouse_for
 from .constants import (
 	FULFILLMENT_ID_FIELD,
 	ORDER_ID_FIELD,
+	ORDER_NOTE_FIELD,
 	ORDER_NUMBER_FIELD,
 	ORDER_STATUS_FIELD,
 	STORE_FIELD,
 )
 from .exceptions import ShopifyConfigError
 from .order import find_sales_order
+from .payloads import order_note
 from .product import get_item_code
 from .utils import Run, log_error, now, site_datetime
 
@@ -95,6 +97,7 @@ def _create_delivery_note(cfg: StoreConfig, so, order, fulfillment, run=None):
 	dn.set(ORDER_ID_FIELD, str(order.get("id")))
 	dn.set(ORDER_NUMBER_FIELD, str(order.get("name") or ""))
 	dn.set(ORDER_STATUS_FIELD, (order.get("financial_status") or "").strip())
+	dn.set(ORDER_NOTE_FIELD, order_note(order))
 	dn.set(FULFILLMENT_ID_FIELD, str(fulfillment.get("id")))
 	dn.set(STORE_FIELD, cfg.name)
 	dn.naming_series = naming_series(company_cfg, "Delivery Note")
@@ -121,8 +124,6 @@ def _create_delivery_note(cfg: StoreConfig, so, order, fulfillment, run=None):
 	if run:
 		run.bump("delivery_notes_created")
 
-	if order.get("note"):
-		dn.add_comment(text=f"Shopify order note: {order.get('note')}")
 	return dn.name
 
 

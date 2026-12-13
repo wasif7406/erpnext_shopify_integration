@@ -132,3 +132,73 @@ def test_poll_advances_the_cursor_after_a_clean_run(monkeypatch):
 	order_module.poll_orders(FakeCfg(), FakeRun())
 
 	assert any("last_order_sync_on" in values for values in written)
+
+
+class FakeSalesOrder:
+	"""A submitted SO stub: refresh_existing only needs get/reload/add_comment."""
+
+	docstatus = 1
+	name = "SO-TEST-0001"
+
+	def __init__(self, note=""):
+		self.values = {"custom_shopify_note": note}
+		self.comments = []
+
+	def get(self, key):
+		return self.values.get(key)
+
+	def reload(self):
+		pass
+
+	def add_comment(self, text=None):
+		self.comments.append(text)
+
+
+def test_refresh_mirrors_a_note_written_after_the_import(monkeypatch):
+	"""The note is normally typed *after* the order arrives, so refresh must copy it."""
+	written = {}
+	monkeypatch.setattr(
+		order_module, "set_values", lambda doctype, name, values, commit=False: written.update(values)
+	)
+	monkeypatch.setattr(order_module, "_sync_order_changes", lambda *a, **k: None)
+	monkeypatch.setattr(order_module, "_note_refunds", lambda *a, **k: None)
+	monkeypatch.setattr(order_module, "_sync_cancelled_fulfilments", lambda *a, **k: None)
+	monkeypatch.setattr(order_module, "_after_import", lambda *a, **k: None)
+
+	so = FakeSalesOrder()
+	order_module.refresh_existing(
+		FakeCfg(), so, {"id": 9, "name": "VM9", "note": "Call before delivery"}
+	)
+
+	assert written["custom_shopify_note"] == "Call before delivery"
+	assert any("Call before delivery" in (comment or "") for comment in so.comments)
+
+
+def test_refresh_clears_the_note_when_shopify_clears_it(monkeypatch):
+	written = {}
+	monkeypatch.setattr(
+		order_module, "set_values", lambda doctype, name, values, commit=False: written.update(values)
+	)
+
+	so = FakeSalesOrder(note="Call before delivery")
+	so.docstatus = 0  # stops after the note/status stamp
+	order_module.refresh_existing(FakeCfg(), so, {"id": 9, "name": "VM9", "note": None})
+
+	assert written["custom_shopify_note"] == ""
+	assert so.comments == ["Shopify order note cleared in Shopify"]
+
+
+def test_refresh_leaves_an_untouched_note_alone(monkeypatch):
+	written = {}
+	monkeypatch.setattr(
+		order_module, "set_values", lambda doctype, name, values, commit=False: written.update(values)
+	)
+
+	so = FakeSalesOrder(note="Call before delivery")
+	so.docstatus = 0
+	order_module.refresh_existing(
+		FakeCfg(), so, {"id": 9, "name": "VM9", "note": "Call before delivery"}
+	)
+
+	assert "custom_shopify_note" not in written, "an unchanged note must not be re-written"
+	assert so.comments == []

@@ -15,6 +15,7 @@ directions off by default**.
 | Company | one company per site | one store can serve several companies (N:M) |
 | Direction | always on when enabled | two master switches, **both default OFF** |
 | Order owner | no field | `Sales Order.custom_shopify_store` |
+| Order note ("Call before delivery") | a timeline comment, written once | `custom_shopify_note` field on Sales Order / Invoice / Delivery Note, **refreshed on every sync** |
 | Duplicate protection | per-order id check | per-order + per-customer lock, conditional claim on link fields, unique map indexes, persistent retry queue |
 | History | `Ecommerce Integration Log` | `Shopify Sync Run`, `Shopify Webhook Log`, `Shopify Item/Customer Map` |
 | Runtime | `shopify` + `pyactiveresource` | plain `requests` REST client |
@@ -433,6 +434,16 @@ python -m pytest shopify_integration/tests -q
   of scope for v0.1.
 * **No refunds/credit notes** from Shopify refunds. A refunded order stays
   un-invoiced; a delivered-then-refunded order needs a manual credit note.
+* **The order note is mirrored, not merged.** Shopify's `order.note` (the
+  merchant's Notes panel — "Call before delivery") is copied into
+  `custom_shopify_note` on the Sales Order, and onto the invoice and delivery
+  note it spawns. Shopify owns the text: a note written *after* the import
+  arrives on the next `orders/updated`/poll, and clearing it in Shopify clears
+  the field. The invoice and delivery note take the note **as it stood when they
+  were created**; a later edit refreshes the Sales Order only. Two things are
+  **not** synced because they are not that note:
+  `order.note_attributes` (key/values a storefront or delivery app put on the
+  cart) and `customer.note`.
 * **No stock on invoice**: use Delivery Notes (or your own stock process).
 * **One token per store**: Shopify's Admin API token is per app/shop.
 * **Taxes as `Actual` rows**: Shopify sends amounts, not rates; ERPNext is

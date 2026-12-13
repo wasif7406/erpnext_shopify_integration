@@ -29,6 +29,7 @@ from .client import ShopifyClient
 from .config import StoreConfig, config, cost_center_for, naming_series
 from .constants import (
 	ORDER_ID_FIELD,
+	ORDER_NOTE_FIELD,
 	ORDER_NUMBER_FIELD,
 	ORDER_STATUS_FIELD,
 	POLL_OVERLAP_MINUTES,
@@ -41,7 +42,7 @@ from .exceptions import (
 	ShopifyConfigError,
 	ShopifyUnmappedProduct,
 )
-from .payloads import is_cancelled, is_paid, order_items_changed, shopify_time
+from .payloads import is_cancelled, is_paid, order_items_changed, order_note, shopify_time
 from .product import ensure_items
 from .taxes import get_dummy_price_list, get_dummy_tax_category, get_order_taxes
 from .utils import Run, log_error, money, now, set_values, site_datetime
@@ -306,6 +307,7 @@ def _create_sales_order(cfg: StoreConfig, order: dict, run=None):
 			ORDER_ID_FIELD: order_id,
 			ORDER_NUMBER_FIELD: str(order.get("name") or ""),
 			ORDER_STATUS_FIELD: _status_text(order),
+			ORDER_NOTE_FIELD: order_note(order),
 			STORE_FIELD: cfg.name,
 			"custom_shopify_synced_on": now(),
 			"contact_email": (order.get("customer") or {}).get("email") or order.get("email"),
@@ -330,8 +332,6 @@ def _create_sales_order(cfg: StoreConfig, order: dict, run=None):
 
 	_warn_total_mismatch(so, order, run=run)
 
-	if order.get("note"):
-		so.add_comment(text=f"Shopify order note: {order.get('note')}")
 	if run:
 		run.bump("orders_created")
 
@@ -363,16 +363,27 @@ def _should_invoice(order) -> bool:
 
 
 def refresh_existing(cfg: StoreConfig, so, order, run=None):
-	"""Refresh status, edited lines, refunds and cancelled fulfilments."""
+	"""Refresh status, note, edited lines, refunds and cancelled fulfilments."""
+	note = order_note(order)
+	note_changed = (so.get(ORDER_NOTE_FIELD) or "") != note
 	values = {
 		ORDER_STATUS_FIELD: _status_text(order),
 		ORDER_NUMBER_FIELD: str(order.get("name") or ""),
 		"custom_shopify_synced_on": now(),
 	}
+	if note_changed:
+		# The note is usually written *after* the order is placed ("Call before
+		# delivery"), so a create-only copy would always be empty. Shopify owns
+		# the text; a cleared note clears the mirror.
+		values[ORDER_NOTE_FIELD] = note
 	if not so.get(STORE_FIELD):
 		values[STORE_FIELD] = cfg.name
 	set_values("Sales Order", so.name, values)
 	so.reload()
+	if note_changed:
+		so.add_comment(
+			text=f"Shopify order note: {note}" if note else "Shopify order note cleared in Shopify"
+		)
 
 	if so.docstatus != 1:
 		return

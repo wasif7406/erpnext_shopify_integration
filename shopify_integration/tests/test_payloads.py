@@ -15,6 +15,7 @@ from shopify_integration.payloads import (
 	line_net_rate,
 	normalize_datetime,
 	order_items_changed,
+	order_note,
 	retry_delay_minutes,
 	shipping_net_amount,
 	shopify_time,
@@ -127,3 +128,25 @@ def test_order_items_changed_ignores_rounding_noise():
 	assert not order_items_changed(base, list(base))
 	assert order_items_changed(base, [("ITEM-A", 2, 1999.0), ("ITEM-B", 2, 1799.1)])
 	assert order_items_changed(base, [("ITEM-A", 1, 1999.0)])
+
+
+def test_order_note_is_the_admin_note_trimmed():
+	# The "Notes" panel in the Shopify admin is `order.note`; the text can be
+	# null, empty, padded, or carry the merchant's own line breaks.
+	assert order_note({"note": "  Call before delivery  "}) == "Call before delivery"
+	assert order_note({"note": "Call before delivery\r\nRing twice"}) == "Call before delivery\nRing twice"
+	assert order_note({"note": None}) == ""
+	assert order_note({"note": ""}) == ""
+	assert order_note({"note": "   \n "}) == ""
+	assert order_note({}) == ""
+	assert order_note(None) == ""
+
+
+def test_order_note_is_not_note_attributes():
+	"""`note_attributes` are cart key/values, not the merchant's note."""
+	order = {"note": "", "note_attributes": [{"name": "Call before delivery", "value": "yes"}]}
+	assert order_note(order) == ""
+
+
+def test_order_note_is_capped_at_the_shopify_limit():
+	assert len(order_note({"note": "x" * 6000})) == 5000

@@ -17,6 +17,7 @@ from frappe.utils import getdate, nowdate
 from .config import StoreConfig, config, cost_center_for, naming_series
 from .constants import (
 	ORDER_ID_FIELD,
+	ORDER_NOTE_FIELD,
 	ORDER_NUMBER_FIELD,
 	ORDER_STATUS_FIELD,
 	PAYMENT_ENTRY_FIELD,
@@ -25,7 +26,7 @@ from .constants import (
 	STORE_FIELD,
 )
 from .order import find_invoice, find_sales_order, _refresh_existing_safe
-from .payloads import invoice_may_be_created
+from .payloads import invoice_may_be_created, order_note
 from .utils import Run, claim_field, field_exists, log_error, now, site_datetime
 
 
@@ -100,6 +101,7 @@ def _create_invoice(cfg: StoreConfig, so, order, run=None):
 	si.set(ORDER_ID_FIELD, str(order.get("id")))
 	si.set(ORDER_NUMBER_FIELD, str(order.get("name") or ""))
 	si.set(ORDER_STATUS_FIELD, (order.get("financial_status") or "").strip())
+	si.set(ORDER_NOTE_FIELD, order_note(order))
 	si.set(STORE_FIELD, cfg.name)
 	si.naming_series = naming_series(company_cfg, "Sales Invoice")
 	si.set_posting_time = 1
@@ -129,9 +131,6 @@ def _create_invoice(cfg: StoreConfig, so, order, run=None):
 
 	if company_cfg.create_payment_entry:
 		_make_payment_entry(cfg, company_cfg, si, run=run)
-
-	if order.get("note"):
-		si.add_comment(text=f"Shopify order note: {order.get('note')}")
 
 	return si.name
 

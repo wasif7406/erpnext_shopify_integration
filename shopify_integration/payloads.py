@@ -225,6 +225,25 @@ def order_items_changed(current, incoming) -> bool:
 	return normalise(current) != normalise(incoming)
 
 
+def order_note(order) -> str:
+	"""The merchant's order note as stored, or "" when Shopify has none.
+
+	Shopify sends `note` as the free text edited in the admin's Notes panel
+	("Call before delivery"); it can be `null`, empty, or padded with the
+	newlines the admin keeps. This is *not* `note_attributes`, which are the
+	key/value pairs a storefront or app put on the cart.
+	"""
+	if not order:
+		return ""
+	note = order.get("note") if isinstance(order, dict) else None
+	if not note:
+		return ""
+	text = str(note).replace("\r\n", "\n").replace("\r", "\n").strip()
+	# A Shopify note is capped at 5000 characters; keep the mirror inside the
+	# column as well rather than letting a pathological payload trim silently.
+	return text[:5000]
+
+
 def valid_shopify_signature(body: bytes, signature: str, secret: str) -> bool:
 	"""Verify Shopify's `X-Shopify-Hmac-Sha256` over the raw request body."""
 	if not body or not signature or not secret:

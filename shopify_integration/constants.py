@@ -6,7 +6,7 @@ Anything that can differ per shop or per ERPNext company belongs in
 
 # Bumped whenever we need to prove which code a site is actually running; call
 # `shopify_integration.api.health` after a deploy and compare.
-BUILD = "2026-11-28.1"
+BUILD = "2026-12-14.1"
 
 APP = "shopify_integration"
 MODULE = "Shopify Integration"
@@ -179,6 +179,11 @@ SHOPIFY_CONSENT_STATES = {
 	"NOT_SUBSCRIBED": CONSENT_NOT_SUBSCRIBED,
 	"UNSUBSCRIBED": CONSENT_UNSUBSCRIBED,
 }
+
+# The merchant's free-text note on the Shopify order ("Call before delivery").
+# The field mirror is refreshed on every sync: Shopify owns the text, and a note
+# typed in the admin *after* the import must still reach the documents.
+ORDER_NOTE_FIELD = "custom_shopify_note"
 
 # Fieldnames are `custom_*` because ERPNext ships none of this natively. They
 # are created by `fields.ensure_custom_fields()` and are never renamed: the
