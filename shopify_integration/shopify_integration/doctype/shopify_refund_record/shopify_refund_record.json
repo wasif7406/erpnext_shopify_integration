@@ -1,0 +1,481 @@
+{
+ "actions": [],
+ "allow_rename": 0,
+ "autoname": "field:refund_key",
+ "creation": "2026-12-28 01:00:00.000000",
+ "description": "One Shopify refund per store, with verified transaction details and a manual ERPNext credit/return reconciliation workflow. No accounting documents are created by the connector.",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "store",
+  "shopify_refund_id",
+  "refund_key",
+  "shopify_order_id",
+  "order_number",
+  "sales_order",
+  "company",
+  "customer",
+  "column_break_1",
+  "status",
+  "transaction_status",
+  "refund_amount",
+  "refund_currency",
+  "order_currency",
+  "refund_created_at",
+  "refund_processed_at",
+  "last_synced_on",
+  "section_review",
+  "verification_message",
+  "review_reason",
+  "review_hold",
+  "column_break_review",
+  "last_notified_on",
+  "section_shopify",
+  "shopify_note",
+  "source_hash",
+  "section_links",
+  "credit_note",
+  "return_note",
+  "link_note",
+  "link_amount_difference",
+  "link_warning",
+  "linked_by",
+  "linked_on",
+  "linked_source_hash",
+  "column_break_links",
+  "postex_managed",
+  "postex_reference",
+  "postex_warning",
+  "section_manual_history",
+  "ignore_reason",
+  "ignored_by",
+  "ignored_on",
+  "reopen_reason",
+  "reopened_by",
+  "reopened_on",
+  "section_transactions",
+  "transactions",
+  "section_lines",
+  "refund_lines",
+  "section_actions",
+  "actions"
+ ],
+ "fields": [
+  {
+   "fieldname": "store",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Shopify Store",
+   "options": "Shopify Store",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "shopify_refund_id",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Shopify Refund ID",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "description": "Deterministic store + Shopify refund identity.",
+   "fieldname": "refund_key",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Refund Key",
+   "read_only": 1,
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "shopify_order_id",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Shopify Order ID",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "order_number",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Shopify Order Number",
+   "read_only": 1
+  },
+  {
+   "description": "ERPNext Sales Order name kept as plain data so cancelling or deleting an order never invalidates this audit record. Use the Open Sales Order button.",
+   "fieldname": "sales_order",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Sales Order",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "label": "Company",
+   "options": "Company",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "customer",
+   "fieldtype": "Link",
+   "label": "Customer",
+   "options": "Customer",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "default": "Needs Review",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Status",
+   "options": "Needs Review\nReady\nLinked\nIgnored",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "transaction_status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Transaction Verification",
+   "options": "Verified\nPending\nFailed\nNeeds Review",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "refund_amount",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Refund Amount",
+   "precision": "2",
+   "read_only": 1
+  },
+  {
+   "fieldname": "refund_currency",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Refund Currency",
+   "read_only": 1
+  },
+  {
+   "fieldname": "order_currency",
+   "fieldtype": "Data",
+   "label": "Order Currency",
+   "read_only": 1
+  },
+  {
+   "fieldname": "refund_created_at",
+   "fieldtype": "Datetime",
+   "label": "Refund Created At",
+   "read_only": 1
+  },
+  {
+   "fieldname": "refund_processed_at",
+   "fieldtype": "Datetime",
+   "label": "Refund Processed At",
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_synced_on",
+   "fieldtype": "Datetime",
+   "label": "Last Synced On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_review",
+   "fieldtype": "Section Break",
+   "label": "Verification and Review"
+  },
+  {
+   "fieldname": "verification_message",
+   "fieldtype": "Small Text",
+   "label": "Transaction Verification Message",
+   "read_only": 1
+  },
+  {
+   "fieldname": "review_reason",
+   "fieldtype": "Small Text",
+   "label": "Review Reason",
+   "read_only": 1
+  },
+  {
+   "fieldname": "review_hold",
+   "fieldtype": "Small Text",
+   "label": "Change Hold",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_review",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "last_notified_on",
+   "fieldtype": "Datetime",
+   "label": "Last Notified On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_shopify",
+   "fieldtype": "Section Break",
+   "label": "Shopify Details",
+   "collapsible": 1
+  },
+  {
+   "fieldname": "shopify_note",
+   "fieldtype": "Small Text",
+   "label": "Shopify Refund Note",
+   "read_only": 1
+  },
+  {
+   "fieldname": "source_hash",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Latest Source Hash",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_links",
+   "fieldtype": "Section Break",
+   "label": "Manual ERPNext Link",
+   "collapsible": 1
+  },
+  {
+   "description": "Existing submitted return Sales Invoice. Stored as plain data so later document changes never block this audit record. Use the Link action and the Open button.",
+   "fieldname": "credit_note",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Credit Note",
+   "read_only": 1,
+   "search_index": 1,
+   "unique": 1
+  },
+  {
+   "description": "Existing submitted return Delivery Note. Stored as plain data so later document changes never block this audit record. Use the Link action and the Open button.",
+   "fieldname": "return_note",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Return Note",
+   "read_only": 1,
+   "search_index": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "link_note",
+   "fieldtype": "Small Text",
+   "label": "Link Note",
+   "read_only": 1
+  },
+  {
+   "fieldname": "link_amount_difference",
+   "fieldtype": "Float",
+   "label": "Credit Note / Refund Difference",
+   "precision": "2",
+   "read_only": 1
+  },
+  {
+   "fieldname": "link_warning",
+   "fieldtype": "Small Text",
+   "label": "Link Warning",
+   "read_only": 1
+  },
+  {
+   "fieldname": "linked_by",
+   "fieldtype": "Data",
+   "label": "Linked By",
+   "read_only": 1
+  },
+  {
+   "fieldname": "linked_on",
+   "fieldtype": "Datetime",
+   "label": "Linked On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "linked_source_hash",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Source Hash at Linking",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_links",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "postex_managed",
+   "fieldtype": "Check",
+   "label": "PostEx Managed Order",
+   "read_only": 1
+  },
+  {
+   "fieldname": "postex_reference",
+   "fieldtype": "Small Text",
+   "label": "PostEx Reference",
+   "read_only": 1
+  },
+  {
+   "fieldname": "postex_warning",
+   "fieldtype": "Small Text",
+   "label": "PostEx Duplication Warning",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_manual_history",
+   "fieldtype": "Section Break",
+   "label": "Ignore / Reopen History",
+   "collapsible": 1
+  },
+  {
+   "fieldname": "ignore_reason",
+   "fieldtype": "Small Text",
+   "label": "Last Ignore Reason",
+   "read_only": 1
+  },
+  {
+   "fieldname": "ignored_by",
+   "fieldtype": "Data",
+   "label": "Ignored By",
+   "read_only": 1
+  },
+  {
+   "fieldname": "ignored_on",
+   "fieldtype": "Datetime",
+   "label": "Ignored On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "reopen_reason",
+   "fieldtype": "Small Text",
+   "label": "Last Reopen Reason",
+   "read_only": 1
+  },
+  {
+   "fieldname": "reopened_by",
+   "fieldtype": "Data",
+   "label": "Reopened By",
+   "read_only": 1
+  },
+  {
+   "fieldname": "reopened_on",
+   "fieldtype": "Datetime",
+   "label": "Reopened On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_transactions",
+   "fieldtype": "Section Break",
+   "label": "Refund Transactions"
+  },
+  {
+   "fieldname": "transactions",
+   "fieldtype": "Table",
+   "label": "Transactions",
+   "options": "Shopify Refund Transaction",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_lines",
+   "fieldtype": "Section Break",
+   "label": "Refunded Lines",
+   "collapsible": 1
+  },
+  {
+   "fieldname": "refund_lines",
+   "fieldtype": "Table",
+   "label": "Refund Lines",
+   "options": "Shopify Refund Line",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_actions",
+   "fieldtype": "Section Break",
+   "label": "Action History",
+   "collapsible": 1
+  },
+  {
+   "fieldname": "actions",
+   "fieldtype": "Table",
+   "label": "Actions",
+   "options": "Shopify Refund Action",
+   "read_only": 1
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-28 01:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Shopify Integration",
+ "name": "Shopify Refund Record",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 0,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 0,
+   "delete": 0,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Accounts Manager",
+   "share": 0,
+   "write": 1
+  },
+  {
+   "create": 0,
+   "delete": 0,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Sales Manager",
+   "share": 0,
+   "write": 0
+  },
+  {
+   "create": 0,
+   "delete": 0,
+   "email": 0,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Stock Manager",
+   "share": 0,
+   "write": 0
+  }
+ ],
+ "quick_entry": 0,
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}

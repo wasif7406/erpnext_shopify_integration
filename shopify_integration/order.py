@@ -24,7 +24,8 @@ import datetime
 import frappe
 from frappe.utils import flt, get_datetime, get_system_timezone, now_datetime, nowdate
 
-from . import retry
+from . import retry, order_rules as rules, order_policy as policy
+from .order_policy import ReviewRequired
 from .client import ShopifyClient
 from .config import StoreConfig, config, cost_center_for, naming_series
 from .constants import (
@@ -53,23 +54,20 @@ from .utils import Run, log_error, money, now, set_values, site_datetime
 # ---------------------------------------------------------------------------
 def find_sales_order(cfg: StoreConfig, order_id, order_number=None):
 	order_id = str(order_id)
-	name = frappe.db.get_value(
-		"Sales Order", {ORDER_ID_FIELD: order_id, STORE_FIELD: cfg.name}, "name", order_by="creation desc"
-	)
-	if name:
-		return frappe.get_doc("Sales Order", name)
+	names = frappe.get_all('Sales Order', filters={ORDER_ID_FIELD: order_id, STORE_FIELD: cfg.name}, pluck='name', limit=2)
+	if len(names) > 1:
+		raise ReviewRequired('Duplicate ERPNext orders for this Shopify store and order ID.')
+	if names:
+		return frappe.get_doc('Sales Order', names[0])
 
 	# Legacy / pre-app row: adopt it for this store instead of importing twice.
-	name = frappe.db.get_value(
-		"Sales Order",
-		{ORDER_ID_FIELD: order_id, STORE_FIELD: ("is", "not set")},
-		"name",
-		order_by="creation desc",
-	)
-	if name:
-		if _adopt_legacy_row(name, cfg, order_id, order_number):
-			return frappe.get_doc("Sales Order", name)
-		return None
+	names = frappe.get_all('Sales Order', filters={ORDER_ID_FIELD: order_id, STORE_FIELD: ('is','not set')}, pluck='name', limit=2)
+	if len(names) > 1:
+		raise ReviewRequired('Multiple unassigned Sales Orders match this Shopify ID.')
+	if names:
+		if _adopt_legacy_row(names[0], cfg, order_id, order_number):
+			return frappe.get_doc('Sales Order', names[0])
+		raise ReviewRequired('Legacy order ownership could not be established.')
 
 	# Rows created by the historical CSV import carry only `po_no` (the Shopify
 	# order name) and no Shopify id. Matching them here is what stops a
@@ -92,12 +90,8 @@ def find_sales_order(cfg: StoreConfig, order_id, order_number=None):
 			if not row_number or row_number == number:
 				if _adopt_legacy_row(rows[0].name, cfg, order_id, number):
 					return frappe.get_doc("Sales Order", rows[0].name)
-				return None
-		if len(rows) > 1:
-			log_error(
-				"Shopify: several orders share one po_no",
-				f"store={cfg.name} number={number}; not adopting any of them",
-			)
+		if rows:
+			raise ReviewRequired('Ambiguous historical order number. Confirm store ownership manually.')
 	return None
 
 
@@ -105,6 +99,11 @@ def _adopt_legacy_row(name, cfg: StoreConfig, order_id, order_number=None) -> bo
 	"""Claim an unowned row once (conditional UPDATE, never overwrite a store)."""
 	from .utils import claim_field
 
+	legacy = frappe.get_doc('Sales Order', name)
+	if legacy.get('custom_shopify_state') or legacy.company not in [c.company for c in cfg.companies if c.enabled]:
+		raise ReviewRequired('Frozen historical order or different company; confirm the legacy mapping manually.')
+	if frappe.db.count(STORE_DOCTYPE, {'enabled': 1}) > 1:
+		raise ReviewRequired('Multiple stores enabled. Assign the legacy order to the correct store first.')
 	if not claim_field("Sales Order", name, STORE_FIELD, cfg.name):
 		return False
 	values = {ORDER_ID_FIELD: str(order_id)}
@@ -167,110 +166,158 @@ def import_order(cfg: StoreConfig, order: dict, run: Run | None = None, trigger:
 	if not cfg.pull_orders:
 		return None, "order pull disabled"
 
-	order_id = str(order["id"])
-	order_number = str(order.get("name") or "")
-
-	# Existing orders are ALWAYS refreshed, even when they predate the pull
-	# cutoff: the cutoff exists to stop a backfill, not to freeze status.
-	existing = find_sales_order(cfg, order_id, order_number)
-	if existing:
-		if cfg.dry_run:
-			if run:
-				run.bump("orders_skipped")
-			return existing, "dry run"
-		_refresh_existing_safe(cfg, existing, order, run=run)
-		return existing, "exists"
-
-	# Hard cutoff for *new* orders only.
-	if not force and cfg.is_historical(order):
-		if run:
-			run.bump("orders_skipped")
-		return None, "before pull cutoff"
-
-	if is_cancelled(order):
-		if run:
-			run.bump("orders_skipped")
-		return None, "cancelled before import"
-
 	if cfg.dry_run:
 		if run:
-			run.bump("orders_skipped")
-			run.note(f"dry run: would import {order.get('name')}")
-		return None, "dry run"
+			run.bump('orders_skipped')
+		return None, 'dry run'
+	from frappe.utils.synchronization import filelock
+	with filelock(rules.key(cfg.name, order['id']), timeout=10):
+		return _locked_import(cfg, order, run, force)
 
-	from frappe.utils.synchronization import LockTimeoutError, filelock
 
+def _locked_import(cfg, order, run, force, decision=None):
+	from contextlib import nullcontext
+	from frappe.utils.synchronization import filelock
+	from .refund import sync_refunds
+
+	order_id = str(order['id'])
+	# Workers may have read settings in an older repeatable-read transaction.
+	frappe.db.commit()
+	record = policy.get_record(cfg.name, order_id)
+	stamp = rules.revision(order)
+	if record and record.source_updated and stamp and stamp < record.source_updated:
+		return None, 'older revision ignored'
+	if not stamp or (record and stamp == record.source_updated and rules.source_hash(order) != record.source_hash):
+		order = ShopifyClient(cfg, budget=_budget(run)).order(order_id)
+		if not order or str(order.get('id')) != order_id or not rules.revision(order):
+			raise ShopifyConfigError('Cannot establish current Shopify order revision.')
+		if record and record.source_updated and rules.revision(order) < record.source_updated:
+			return None, 'older revision ignored'
+	if decision and (not record or str(record.modified) != decision['modified'] or rules.source_hash(order) != record.source_hash):
+		frappe.throw('The order changed. Refresh from Shopify and review again.')
+	was_cancelled = record and record.status in ('Cancelled','Cancellation Requested')
+	record = policy.start(cfg, order, record)
+	so = None
 	try:
-		with filelock(f"shopify-order-{cfg.name}-{order_id}", timeout=0):
-			# Re-check inside the lock: a webhook and the poll can race.
-			existing = find_sales_order(cfg, order_id, order_number)
-			if existing:
-				if run:
-					run.bump("orders_updated")
-				_refresh_existing_safe(cfg, existing, order, run=run)
-				return existing, "exists"
-			try:
-				so, result = _create_sales_order(cfg, order, run=run)
-				if not getattr(so.flags, "shopify_downstream_failed", False):
-					retry.resolve(cfg.name, order_id, getattr(so, "name", None))
-				return so, result
-			except ShopifyUnmappedProduct as exc:
-				# A test/unlisted product: skip the whole order, create nothing.
-				# Recorded so the merchant sees it and so it imports itself once
-				# an Item Map is added (retried once a day).
-				frappe.db.rollback()
-				retry.remember(cfg.name, order, exc, skipped=True)
-				if run:
-					run.bump("orders_skipped")
-					run.note(f"skipped {order.get('name')}: {exc}")
-				return None, str(exc)
-			except ShopifyBudgetExhausted:
-				frappe.db.rollback()
-				raise
-			except Exception as exc:
-				frappe.db.rollback()
-				retry.remember(cfg.name, order, exc)
-				log_error(
-					"Shopify: order import failed",
-					f"{cfg.name} / {order.get('name')}\n{frappe.get_traceback()}",
+		if was_cancelled and not is_cancelled(order):
+			raise ReviewRequired('Shopify cancellation conflict. Verify the order before processing.')
+		if decision:
+			record.review_note = decision['action'] + ': ' + decision['reason']
+			record.reviewed_by = frappe.session.user
+			record.reviewed_at = now()
+			record.decision_hash = rules.commercial_hash(order) if decision['action'] == 'Keep ERP order' else ''
+			policy.save(record)
+			frappe.db.commit()
+		so = find_sales_order(cfg, order_id, order.get('name'))
+		if record.sales_order and (not so or record.sales_order != so.name):
+			raise ReviewRequired('Linked Sales Order changed or is missing. Check duplicate orders.')
+		if not so and not force and cfg.is_historical(order):
+			policy.finish(record, None, 'Skipped', 'Before import cutoff', run)
+			frappe.db.commit()
+			return None, 'before pull cutoff'
+		if so and cfg.resolve_company(order).company != so.company:
+			raise ReviewRequired('Order routing differs from the original company.')
+		with (filelock(f'postex-book-{so.name}', timeout=10) if so else nullcontext()):
+			if so:
+				frappe.db.commit()
+				so.reload()
+				if so.get('custom_shopify_state'):
+					raise ReviewRequired('Frozen historical order. No automatic changes are permitted.')
+			if order.get('refunds'):
+				refunds = sync_refunds(cfg, so, order, run=run)
+				if refunds['failures'] or refunds['skipped_locked'] or not refunds['seen']:
+					raise ShopifyConfigError('Refund history is incomplete. Retry before posting.')
+				frappe.db.commit()
+			if is_cancelled(order):
+				result = _cancellation(cfg, record, so, order, run, decision)
+			elif record.decision_hash and record.decision_hash == rules.commercial_hash(order):
+				rebaseline = False
+				if so and so.docstatus == 1:
+					# A manager may have aligned ERPNext by hand (for example after
+					# cancelling a courier booking). When the ERP order now matches
+					# Shopify, accept this revision as the new baseline so a later
+					# refresh can re-verify and re-enable processing. A deliberate
+					# keep with differing totals stays a pure hold.
+					try:
+						policy.verify(cfg, record, so, order)
+						rebaseline = True
+					except ReviewRequired:
+						pass
+				policy.finish(
+					record,
+					so,
+					'Kept ERP Order',
+					'ERPNext matches Shopify; baseline accepted. Refresh from Shopify re-verifies and re-enables processing.'
+					if rebaseline else
+					'Manual decision: ERPNext is kept as-is and differs from Shopify. Courier booking stays blocked until they match.',
+					run,
 				)
-				if run:
-					run.fail("order", exc)
-				return None, f"error: {exc}"
-	except LockTimeoutError:
-		if run:
-			run.bump("orders_skipped")
-		return None, "order is being imported by another worker"
-
-
-def _refresh_existing_safe(cfg, so, order, run=None):
-	if run:
-		run.bump("orders_updated")
-	try:
-		refresh_existing(cfg, so, order, run=run)
-		if not getattr(so.flags, "shopify_downstream_failed", False):
-			retry.resolve(cfg.name, order.get("id"), so.name)
-	except ShopifyUnmappedProduct as exc:
-		retry.remember(cfg.name, order, exc, skipped=True, sales_order=so.name)
-		if run:
-			run.note(f"{so.name}: {exc}")
+				result = 'kept ERP order'
+			else:
+				if order.get('refunds'):
+					raise ReviewRequired('Shopify refund recorded. Reconcile manually in Shopify Refund Record; no automatic posting.')
+				if decision and decision['action'] == 'Apply latest edit':
+					order = rules.edited_quantities(order)
+				# REST order responses normally omit transactions, including pending COD.
+				if 'transactions' not in order or order.get('financial_status') != 'pending':
+					data = ShopifyClient(cfg, budget=_budget(run)).get(f'orders/{order_id}/transactions.json')
+					if not isinstance((data or {}).get('transactions'), list):
+						raise ReviewRequired('Shopify payment transactions unavailable.')
+					order = dict(order, transactions=data['transactions'])
+				if so:
+					if run:
+						run.bump('orders_updated')
+					refresh_existing(cfg, so, order, run=run, record=record, decision=decision)
+					result = 'exists'
+				else:
+					so, result = _create_sales_order(cfg, order, run=run, record=record)
+			frappe.db.commit()
+		if not so or not getattr(so.flags, 'shopify_downstream_failed', False):
+			retry.resolve(cfg.name, order_id, getattr(so, 'name', None))
+		return so, result
 	except ShopifyBudgetExhausted:
 		frappe.db.rollback()
 		raise
 	except Exception as exc:
 		frappe.db.rollback()
-		retry.remember(cfg.name, order, exc, sales_order=so.name)
-		log_error(
-			"Shopify: order refresh failed",
-			f"{cfg.name} / {so.name}\n{frappe.get_traceback()}",
-			"Sales Order",
-			so.name,
-		)
+		record = policy.get_record(cfg.name, order_id)
+		if so and record.sales_order and record.sales_order != so.name:
+			so = None
+		policy.finish(record, so, 'Needs Review', str(exc), run, getattr(exc, 'assessment', None))
+		frappe.db.commit()
+		if isinstance(exc, ReviewRequired):
+			# Human review replaces transient retries; the review record remains open.
+			retry.resolve(cfg.name, order_id, getattr(so, 'name', None))
+		else:
+			retry.remember(cfg.name, order, exc, skipped=isinstance(exc, ShopifyUnmappedProduct), sales_order=getattr(so,'name',None))
+			log_error('Shopify: order import failed', f'{cfg.name} / {order_id}\n{frappe.get_traceback()}')
 		if run:
-			run.fail("refresh", exc, "Sales Order", so.name)
+			run.fail('order', exc)
+		return so, f'needs review: {exc}'
 
 
-def _create_sales_order(cfg: StoreConfig, order: dict, run=None):
+def _cancellation(cfg, record, so, order, run, decision):
+	status, reason = 'Cancelled', 'Cancelled before import; no Sales Order created.'
+	if so:
+		set_values('Sales Order', so.name, {ORDER_STATUS_FIELD: 'cancelled'})
+		status, reason = 'Cancellation Requested', 'Automatic Sales Order cancellation is off. Review cancellation.'
+		if so.docstatus == 2:
+			status, reason = 'Cancelled', 'ERPNext Sales Order is already cancelled.'
+		elif rules.moved(so) or so.get('custom_postex_booking_doubt'):
+			reason = 'Stock, billing, history or uncertain booking requires manual review. Verify courier return.'
+		elif cfg.cancel_sales_order or (decision and decision['action'] == 'Cancel Sales Order'):
+			if cancel_sales_order(cfg, so, order, run=run):
+				status, reason = 'Cancelled', 'ERPNext Sales Order cancelled.'
+			else:
+				reason = 'ERPNext cancellation blocked. Check linked documents.'
+		if so.get('custom_postex_tracking_number') and not so.get('custom_postex_booking_cancelled'):
+			reason += ' Verify PostEx cancellation separately. Auto-cancel runs only if enabled on the account.'
+			status = 'Cancellation Requested'
+	policy.finish(record, so, status, reason, run)
+	return status
+
+
+def _create_sales_order(cfg: StoreConfig, order: dict, run=None, record=None):
 	company_cfg = cfg.resolve_company(order)
 	order_id = str(order["id"])
 
@@ -311,7 +358,7 @@ def _create_sales_order(cfg: StoreConfig, order: dict, run=None):
 			STORE_FIELD: cfg.name,
 			"custom_shopify_synced_on": now(),
 			"contact_email": (order.get("customer") or {}).get("email") or order.get("email"),
-			"contact_phone": (order.get("customer") or {}).get("phone") or order.get("phone"),
+			"contact_phone": (order.get("shipping_address") or {}).get("phone") or order.get("phone") or (order.get("customer") or {}).get("phone"),
 			"customer_address": _address_name(customer, order, "Billing"),
 			"shipping_address_name": _address_name(customer, order, "Shipping"),
 			"shipping_address": _shipping_text(order),
@@ -323,14 +370,15 @@ def _create_sales_order(cfg: StoreConfig, order: dict, run=None):
 
 	try:
 		so.insert(ignore_permissions=True, ignore_mandatory=True)
+		policy.verify(cfg, record, so, order)
 		so.submit()
+		policy.verify(cfg, record, so, order)
 	except Exception:
 		frappe.db.rollback()
 		raise
 
 	frappe.db.commit()
 
-	_warn_total_mismatch(so, order, run=run)
 
 	if run:
 		run.bump("orders_created")
@@ -362,7 +410,7 @@ def _should_invoice(order) -> bool:
 	return is_paid(order)
 
 
-def refresh_existing(cfg: StoreConfig, so, order, run=None):
+def refresh_existing(cfg: StoreConfig, so, order, run=None, record=None, decision=None):
 	"""Refresh status, note, edited lines, refunds and cancelled fulfilments."""
 	note = order_note(order)
 	note_changed = (so.get(ORDER_NOTE_FIELD) or "") != note
@@ -386,93 +434,55 @@ def refresh_existing(cfg: StoreConfig, so, order, run=None):
 		)
 
 	if so.docstatus != 1:
+		if record:
+			raise ReviewRequired('ERPNext order is not submitted. Check its current state.')
 		return
-
-	if is_cancelled(order):
-		# Controlled by the store setting (default on). A cancelled Shopify
-		# order cancels its ERPNext Sales Order only when the merchant enabled
-		# it; otherwise the status field alone is stamped above.
-		if cfg.cancel_sales_order:
-			cancel_sales_order(cfg, so, order, run=run)
-		return
-
-	_sync_order_changes(cfg, so, order, run=run)
-	_note_refunds(cfg, so, order, run=run)
+	_sync_order_changes(cfg, so, order, run=run, record=record, decision=decision)
+	if record:
+		policy.verify(cfg, record, so, order)
+		frappe.db.commit()
+		if not policy.downstream_allowed(cfg, so):
+			return
 	_sync_cancelled_fulfilments(cfg, so, order, run=run)
 	_after_import(cfg, so, order, run=run)
 
 
-# ---------------------------------------------------------------------------
-# Edits / refunds / cancelled fulfilments
-# ---------------------------------------------------------------------------
-def _sync_order_changes(cfg: StoreConfig, so, order, run=None):
-	"""Apply a Shopify order edit to an order nobody has delivered/billed yet."""
-	if flt(so.per_delivered) > 0 or flt(so.per_billed) > 0:
-		# Already executed: never rewrite quantities under a delivery/invoice.
-		_warn_total_mismatch(so, order, run=run)
+def _sync_order_changes(cfg, so, order, run=None, record=None, decision=None):
+	if rules.protected(so):
+		if not record.accepted_hash or record.accepted_hash != rules.commercial_hash(order) or record.erp_hash != rules.erp_hash(so):
+			raise ReviewRequired('Booked, dispatched or billed order changed or has no baseline. Keep ERP order or cancel booking and reopen before applying an edit.')
 		return
-
+	manual = decision and decision['action'] == 'Apply latest edit'
+	if record.accepted_hash and record.erp_hash != rules.erp_hash(so) and not manual:
+		raise ReviewRequired('ERPNext order changed locally. Review before applying Shopify edits.')
+	if record.address_hash and record.address_hash != rules.address_hash(order) and not manual:
+		raise ReviewRequired('Shipping address or phone changed. Review before applying the latest edit.')
 	company_cfg = cfg.company_config(so.company)
-	try:
-		items = ensure_items(cfg, order, budget=_budget(run), run=run)
-	except ShopifyUnmappedProduct as exc:
-		# The order can still be invoiced/delivered with its existing lines;
-		# only the edit cannot be applied. Record it and carry on.
-		retry.remember(cfg.name, order, exc, skipped=True, sales_order=so.name)
-		if run:
-			run.note(f"{so.name}: edit skipped, {exc}")
-		_warn_total_mismatch(so, order, run=run)
-		return
+	items = ensure_items(cfg, order, budget=_budget(run), run=run)
 	cost_center = cost_center_for(cfg, company_cfg)
 	for item in items:
-		item["cost_center"] = cost_center
+		item['cost_center'] = cost_center
 	taxes = get_order_taxes(cfg, company_cfg, order, items, cost_center=cost_center)
-
 	current = [(row.item_code, row.qty, row.rate) for row in so.items]
-	incoming = [(row["item_code"], row["qty"], row["rate"]) for row in items]
-	if not order_items_changed(current, incoming):
-		_warn_total_mismatch(so, order, run=run)
+	incoming = [(row['item_code'], row['qty'], row['rate']) for row in items]
+	changed = order_items_changed(current, incoming)
+	if not manual and not changed and (not record.accepted_hash or record.accepted_hash == rules.commercial_hash(order)):
 		return
-
-	so.set("items", items)
-	so.set("taxes", taxes)
-	# ERPNext's own "Update Items" flow uses this flag on submitted orders.
+	if manual:
+		customer = _customer_for_order(cfg, company_cfg, order, run=run)
+		if customer.name != so.customer:
+			raise ReviewRequired('The Shopify customer no longer matches the ERPNext customer.')
+		so.shipping_address_name = _address_name(customer, order, 'Shipping')
+		so.shipping_address = _shipping_text(order)
+		so.contact_phone = (order.get('shipping_address') or {}).get('phone') or order.get('phone') or (order.get('customer') or {}).get('phone')
+	if changed or manual:
+		so.set('items', items)
+	so.set('taxes', taxes)
 	so.flags.ignore_validate_update_after_submit = True
 	so.flags.ignore_permissions = True
 	so.save(ignore_permissions=True)
-	frappe.db.commit()
 	if run:
-		run.note(f"updated {so.name} from a Shopify edit")
-	log_error(
-		"Shopify: order edited after import",
-		f"{cfg.name} / {so.name}: line items were rewritten from Shopify "
-		f"(nothing delivered or billed yet).",
-		"Sales Order",
-		so.name,
-	)
-	_warn_total_mismatch(so, order, run=run)
-
-
-def _note_refunds(cfg: StoreConfig, so, order, run=None):
-	"""Record Shopify refunds on the order; never post to the ledger.
-
-	Returns/COD are settled by the courier process (PostEx), so an automatic
-	credit note here would double-count. The comment is the audit trail.
-	"""
-	refunds = order.get("refunds") or []
-	if not refunds:
-		return
-	amount = 0.0
-	for refund in refunds:
-		for transaction in refund.get("transactions") or []:
-			amount += abs(flt(transaction.get("amount")))
-	_comment_once(
-		so,
-		"Shopify refund recorded",
-		f"Shopify refund recorded: {money(amount)} "
-		f"({order.get('financial_status') or 'refund'}). Not posted to the ledger — "
-		"returns and COD settlements are handled by the courier process.",
-	)
+		run.note(f'Updated {so.name} from Shopify')
 
 
 def _sync_cancelled_fulfilments(cfg: StoreConfig, so, order, run=None):
@@ -488,6 +498,10 @@ def _sync_cancelled_fulfilments(cfg: StoreConfig, so, order, run=None):
 		dn = frappe.get_doc("Delivery Note", name)
 		if dn.docstatus != 1:
 			continue
+		if (not cfg.create_delivery_note or dn.get(STORE_FIELD) != cfg.name
+			or str(dn.get(ORDER_ID_FIELD)) != str(order.get('id')) or dn.company != so.company
+			or dn.get('is_return') or not dn.items or any(row.against_sales_order != so.name for row in dn.items)):
+			raise ReviewRequired('Cancelled fulfilment is not an exclusively owned Shopify delivery. Review manually.')
 		try:
 			dn.flags.ignore_permissions = True
 			dn.cancel()
@@ -505,50 +519,6 @@ def _sync_cancelled_fulfilments(cfg: StoreConfig, so, order, run=None):
 			)
 
 
-def _comment_once(doc, marker: str, text: str):
-	try:
-		if frappe.db.exists(
-			"Comment",
-			{
-				"reference_doctype": doc.doctype,
-				"reference_name": doc.name,
-				"content": ("like", f"%{marker}%"),
-			},
-		):
-			return
-		doc.add_comment(text=text)
-		frappe.db.commit()
-	except Exception:
-		pass
-
-
-def _warn_total_mismatch(so, order, run=None):
-	"""The invoice must equal what Shopify charged; log it once per order."""
-	expected_total = flt(order.get("current_total_price") or order.get("total_price"))
-	if not expected_total:
-		return
-	if abs(flt(so.grand_total) - expected_total) <= 0.05:
-		return
-	message = (
-		f"{so.name} / Shopify {order.get('name')}: ERPNext {so.grand_total} vs "
-		f"Shopify {expected_total}"
-	)
-	if frappe.db.exists(
-		"Comment",
-		{
-			"reference_doctype": "Sales Order",
-			"reference_name": so.name,
-			"content": ("like", "%Shopify total mismatch%"),
-		},
-	):
-		return
-	log_error("Shopify: order total mismatch", message, "Sales Order", so.name)
-	_comment_once(so, "Shopify total mismatch", f"Shopify total mismatch: {message}")
-	if run:
-		run.note(f"total mismatch {so.name}: {so.grand_total} vs {expected_total}")
-
-
-# ---------------------------------------------------------------------------
 # Webhook handlers / poll
 # ---------------------------------------------------------------------------
 def handle_webhook_order(payload, store=None, request_id=None):
@@ -559,111 +529,236 @@ def handle_webhook_order(payload, store=None, request_id=None):
 
 
 def handle_webhook_cancelled(payload, store=None, request_id=None):
-	cfg = config(store)
-	with Run(cfg.name, mode="Cancellations", trigger="Webhook") as run:
-		so = find_sales_order(cfg, payload.get("id"), payload.get("name"))
-		if not so:
-			return {"order": payload.get("name"), "result": "no sales order"}
-		if cfg.cancel_sales_order:
-			cancel_sales_order(cfg, so, payload, run=run)
-			return {"order": payload.get("name"), "sales_order": so.name, "result": "cancelled"}
-		set_values("Sales Order", so.name, {ORDER_STATUS_FIELD: _status_text(payload, cancelled=True)})
-		return {"order": payload.get("name"), "sales_order": so.name, "result": "status only"}
+	if not is_cancelled(payload):
+		raise ShopifyConfigError('Cancellation webhook lacks cancellation evidence.')
+	return handle_webhook_order(payload, store, request_id)
 
 
 def poll_orders(cfg: StoreConfig, run: Run, lookback_days: int | None = None):
-	"""Catch orders whose webhook was missed (or that predate the app)."""
-	since = get_datetime(cfg.store.last_order_sync_on) if cfg.store.last_order_sync_on else None
-	if since:
-		since = since - datetime.timedelta(minutes=POLL_OVERLAP_MINUTES)
+	"""Catch missed webhook changes in a bounded, resumable updated_at window."""
+	from . import paging
+	from .utils import has_any_field
+
+	dry_run = bool(getattr(cfg, "dry_run", False))
+	resumable = not dry_run and has_any_field(STORE_DOCTYPE, *paging.POLL_FIELDS)
+	checkpoint = None
+	if resumable:
+		try:
+			checkpoint = paging.read_checkpoint(cfg.store, paging.POLL_FIELDS)
+		except ValueError:
+			# Incomplete/corrupt resume metadata must not block polling. The
+			# initial checkpoint below overwrites all three fields atomically.
+			checkpoint = None
+		last_raw = paging.store_value(cfg.store, "last_order_sync_on")
+		if checkpoint and last_raw:
+			try:
+				if paging.comparable_datetime(checkpoint.end) <= paging.comparable_datetime(last_raw):
+					checkpoint = None
+			except ValueError:
+				checkpoint = None
+
+	if checkpoint:
+		start, end, cursor = checkpoint.start, checkpoint.end, checkpoint.cursor
+		if run:
+			run.note(f"resuming saved order poll window through {end}")
 	else:
-		days = lookback_days if lookback_days is not None else int(cfg.store.order_sync_lookback_days or 3)
-		since = now_datetime() - datetime.timedelta(days=max(1, days))
+		since = get_datetime(cfg.store.last_order_sync_on) if cfg.store.last_order_sync_on else None
+		if since:
+			since = since - datetime.timedelta(minutes=POLL_OVERLAP_MINUTES)
+			start = since
+		else:
+			days = lookback_days if lookback_days is not None else int(cfg.store.order_sync_lookback_days or 3)
+			start = now_datetime() - datetime.timedelta(days=max(1, days))
+		end = now_datetime()
+		cursor = ""
+		if resumable:
+			# Capture the window before the first request. If the budget stops
+			# before page one, the next tick continues this exact query range.
+			set_values(
+				STORE_DOCTYPE,
+				cfg.name,
+				paging.checkpoint_values(paging.Checkpoint(start, end, ""), paging.POLL_FIELDS),
+				commit=True,
+			)
 
 	client = ShopifyClient(cfg, budget=_budget(run))
 	count = 0
-	# Only a poll that ran to completion may move the cursor. Any other exit
-	# (401, 5xx after retries, timeout, DB error) leaves it untouched so the
-	# next tick re-reads the same window instead of skipping it.
+	# Only a poll that ran to completion may move the high-water mark. Any
+	# other exit leaves the durable cursor/page checkpoint untouched so the
+	# next tick resumes at the last fully processed page (imports are idempotent).
 	completed = False
-	poll_params = {"status": "any", "updated_at_min": _shopify_time(since)}
+	poll_params = {
+		"status": "any",
+		"updated_at_min": _shopify_time(start),
+		"updated_at_max": _shopify_time(end),
+	}
 	if cfg.pull_orders_since:
 		# Let Shopify do the filtering: no new historical order is returned.
 		poll_params["created_at_min"] = _shopify_time(get_datetime(cfg.pull_orders_since))
 	try:
-		for order in client.paginate("orders.json", "orders", params=poll_params):
-			count += 1
-			if run:
-				run.bump("orders_seen")
-			try:
-				import_order(cfg, order, run=run, trigger="Scheduler")
-			except ShopifyBudgetExhausted:
-				raise
-			except Exception as exc:
-				run.fail("order", exc)
-				retry.remember(cfg.name, order, exc)
+		for orders, next_cursor in paging.pages(
+			client,
+			"orders.json",
+			"orders",
+			params=poll_params,
+			page_limit=paging.order_page_limit(
+				_budget(run) if _budget(run) is not None else getattr(cfg, "request_budget", None)
+			),
+			cursor=cursor,
+		):
+			for order in orders:
+				count += 1
+				if run:
+					run.bump("orders_seen")
+				try:
+					import_order(cfg, order, run=run, trigger="Scheduler")
+				except ShopifyBudgetExhausted:
+					raise
+				except Exception as exc:
+					if run:
+						run.fail("order", exc)
+					retry.remember(cfg.name, order, exc)
+			if resumable and next_cursor:
+				# Save only after the entire page has been handled. A budget
+				# stop mid-page replays that page rather than skipping orders.
+				set_values(
+					STORE_DOCTYPE,
+					cfg.name,
+					paging.checkpoint_values(
+						paging.Checkpoint(start, end, next_cursor), paging.POLL_FIELDS
+					),
+					commit=True,
+				)
 		completed = True
 	except ShopifyBudgetExhausted:
-		# Do NOT advance the cursor: orders after the budget cut-off would be
-		# skipped forever. The next tick re-reads from the same point (imports
-		# are idempotent).
 		if run:
 			run.budget_exhausted = 1
+			run.note(
+				"request budget exhausted; order poll will resume from its checkpoint"
+				if resumable
+				else "request budget exhausted; preview stopped without changing saved progress"
+			)
 	except Exception as exc:
 		if run:
 			run.fail("poll", exc)
 		log_error("Shopify: poll failed", f"{cfg.name}\n{frappe.get_traceback()}")
 		raise
 	finally:
-		if completed:
-			set_values(STORE_DOCTYPE, cfg.name, {"last_order_sync_on": now()}, commit=True)
+		if completed and not dry_run:
+			values = {"last_order_sync_on": end}
+			if resumable:
+				values.update(paging.clear_values(paging.POLL_FIELDS))
+			set_values(STORE_DOCTYPE, cfg.name, values, commit=True)
 	return count
 
 
 def sync_old_orders(cfg: StoreConfig, from_datetime, to_datetime, run: Run):
-	"""Backfill by created_at range (the old connector's 'Sync Old Orders')."""
+	"""Backfill a created_at range, resuming from the last completed page."""
+	from . import paging
+	from .utils import has_any_field
+
+	start = get_datetime(from_datetime)
+	end = get_datetime(to_datetime)
+	if not start or not end or end < start:
+		raise ShopifyConfigError("Old-order backfill requires a valid From/To range (To must not be before From).")
+
+	dry_run = bool(getattr(cfg, "dry_run", False))
+	resumable = not dry_run and has_any_field(STORE_DOCTYPE, *paging.OLD_ORDER_FIELDS)
+	checkpoint = None
+	if resumable:
+		try:
+			checkpoint = paging.read_checkpoint(cfg.store, paging.OLD_ORDER_FIELDS)
+		except ValueError:
+			checkpoint = None
+		if checkpoint and not paging.same_range(checkpoint, start, end):
+			# A deliberate range change starts the new range. Old checkpoint
+			# metadata is overwritten atomically before the first request.
+			if run:
+				run.note("backfill range changed; resetting saved page checkpoint")
+			checkpoint = None
+
+	if checkpoint:
+		start, end, cursor = checkpoint.start, checkpoint.end, checkpoint.cursor
+		if run:
+			run.note(f"resuming saved old-order backfill {start} .. {end}")
+	else:
+		cursor = ""
+		if resumable:
+			set_values(
+				STORE_DOCTYPE,
+				cfg.name,
+				paging.checkpoint_values(paging.Checkpoint(start, end, ""), paging.OLD_ORDER_FIELDS),
+				commit=True,
+			)
+
 	client = ShopifyClient(cfg, budget=_budget(run))
 	count = 0
 	created = 0
 	completed = False
 	try:
-		for order in client.paginate(
+		for orders, next_cursor in paging.pages(
+			client,
 			"orders.json",
 			"orders",
 			params={
 				"status": "any",
-				"created_at_min": _shopify_time(get_datetime(from_datetime)),
-				"created_at_max": _shopify_time(get_datetime(to_datetime)),
+				"created_at_min": _shopify_time(start),
+				"created_at_max": _shopify_time(end),
 			},
+			page_limit=paging.order_page_limit(
+				_budget(run) if _budget(run) is not None else getattr(cfg, "request_budget", None)
+			),
+			cursor=cursor,
 		):
-			count += 1
-			run.bump("orders_seen")
-			try:
-				so, result = import_order(cfg, order, run=run, trigger="Old Orders")
-				if result == "created":
-					created += 1
-					frappe.db.commit()
-			except ShopifyBudgetExhausted:
-				raise
-			except Exception as exc:
-				run.fail("order", exc)
-				retry.remember(cfg.name, order, exc)
+			for order in orders:
+				count += 1
+				if run:
+					run.bump("orders_seen")
+				try:
+					so, result = import_order(cfg, order, run=run, trigger="Old Orders")
+					if result == "created":
+						created += 1
+						frappe.db.commit()
+				except ShopifyBudgetExhausted:
+					raise
+				except Exception as exc:
+					if run:
+						run.fail("order", exc)
+					retry.remember(cfg.name, order, exc)
+			if resumable and next_cursor:
+				set_values(
+					STORE_DOCTYPE,
+					cfg.name,
+					paging.checkpoint_values(
+						paging.Checkpoint(start, end, next_cursor), paging.OLD_ORDER_FIELDS
+					),
+					commit=True,
+				)
 		completed = True
 	except ShopifyBudgetExhausted:
-		# Keep the flag set: the next run replays the range (imports are
-		# idempotent) instead of silently losing the rest of the backfill.
-		run.budget_exhausted = 1
-		run.note("request budget exhausted; the range will resume on the next run")
+		# Keep the request flag and page checkpoint: the next run resumes the
+		# exact remaining pages instead of replaying the beginning of the range.
+		if run:
+			run.budget_exhausted = 1
+			run.note(
+				"request budget exhausted; backfill will resume from its checkpoint"
+				if resumable
+				else "request budget exhausted; preview stopped without changing saved progress"
+			)
 	except Exception as exc:
-		run.fail("backfill", exc)
+		if run:
+			run.fail("backfill", exc)
 		log_error("Shopify: old-order backfill failed", f"{cfg.name}\n{frappe.get_traceback()}")
 		raise
 	finally:
-		# Never move the poll cursor from a backfill: it would skip orders that
-		# changed between the backfill and the next poll. Only a completed run
-		# clears the flag (a crash resumes instead of losing the range).
-		if completed:
-			set_values(STORE_DOCTYPE, cfg.name, {"sync_old_orders": 0}, commit=True)
+		# Never move the poll cursor from a backfill. Only a completed, live
+		# run clears the request flag and the saved page checkpoint; dry-run
+		# previews must leave every live checkpoint untouched.
+		if completed and not dry_run:
+			values = {"sync_old_orders": 0}
+			if resumable:
+				values.update(paging.clear_values(paging.OLD_ORDER_FIELDS))
+			set_values(STORE_DOCTYPE, cfg.name, values, commit=True)
 	return {"orders": count, "created": created, "completed": completed}
 
 
@@ -692,6 +787,8 @@ def cancel_sales_order(cfg: StoreConfig, so, order, run=None):
 		return True
 
 	so.reload()
+	if so.docstatus != 1 or rules.moved(so):
+		return False
 	if so.docstatus == 1:
 		try:
 			so.flags.ignore_permissions = True
@@ -748,29 +845,8 @@ def _status_text(order, cancelled: bool = False) -> str:
 
 
 def _address_name(customer, order, address_type):
-	payload = (
-		order.get("shipping_address")
-		if address_type == "Shipping"
-		else (order.get("billing_address") or order.get("shipping_address"))
-	) or {}
-	address_id = payload.get("id")
-	if address_id:
-		name = frappe.db.get_value("Address", {"shopify_address_id": str(address_id)}, "name")
-		if name:
-			return name
-	# Fall back to the newest address of that type linked to the customer.
-	rows = frappe.db.sql(
-		"""
-		select a.name
-		from `tabAddress` a
-		join `tabDynamic Link` dl on dl.parent = a.name and dl.parenttype = 'Address'
-		where dl.link_doctype = 'Customer' and dl.link_name = %s and a.address_type = %s
-		order by a.creation desc
-		limit 1
-		""",
-		(customer.name, address_type),
-	)
-	return rows[0][0] if rows else None
+	from .customer import address_for_order
+	return address_for_order(customer, order, address_type)
 
 
 def _shipping_text(order):

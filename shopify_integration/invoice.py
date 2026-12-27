@@ -25,15 +25,25 @@ from .constants import (
 	POSTING_PAID_DATE,
 	STORE_FIELD,
 )
-from .order import find_invoice, find_sales_order, _refresh_existing_safe
+from .order import find_invoice
+from .order_policy import downstream_allowed
 from .payloads import invoice_may_be_created, order_note
 from .utils import Run, claim_field, field_exists, log_error, now, site_datetime
+
+
+def _allowed(cfg, so, run=None):
+	allowed = bool(downstream_allowed(cfg, so))
+	if not allowed and run:
+		run.note(f"{so.name}: Shopify invoice creation skipped by order processing policy")
+	return allowed
 
 
 def ensure_invoice(cfg: StoreConfig, so, order: dict, run: Run | None = None):
 	if not cfg.enabled or not cfg.pull_enabled or not cfg.create_sales_invoice or cfg.dry_run:
 		return None
 	if so.docstatus != 1:
+		return None
+	if not _allowed(cfg, so, run=run):
 		return None
 
 	order_id = str(order.get("id"))
@@ -116,6 +126,8 @@ def _create_invoice(cfg: StoreConfig, so, order, run=None):
 
 	try:
 		si.insert(ignore_permissions=True, ignore_mandatory=True)
+		if si.update_stock or si.currency != so.currency or abs(si.grand_total - so.grand_total) > 0.005:
+			raise ValueError('Shopify invoice would move stock or differ from the verified order total.')
 		si.submit()
 	except Exception:
 		frappe.db.rollback()
@@ -151,11 +163,17 @@ def _posting_date(company_cfg, order):
 # Payment Entry (idempotent, resumable)
 # ---------------------------------------------------------------------------
 def _resume_payment(cfg: StoreConfig, so, invoice_name, run=None):
-	if not cfg.create_payment_entry or not invoice_name:
+	if not invoice_name:
 		return None
 	try:
 		company_cfg = cfg.company_config(so.company)
+		if not company_cfg.create_payment_entry:
+			return None
 		si = frappe.get_doc("Sales Invoice", invoice_name)
+		if (si.docstatus != 1 or si.is_return or si.company != so.company or si.customer != so.customer
+			or si.currency != so.currency or abs(si.grand_total - so.grand_total) > 0.005
+			or not si.items or any(row.sales_order != so.name for row in si.items)):
+			raise ValueError('Invoice ownership or total differs from the verified Shopify order.')
 		return _make_payment_entry(cfg, company_cfg, si, run=run)
 	except Exception as exc:
 		log_error(
@@ -285,23 +303,16 @@ def _rollback_duplicate_payment(payment):
 def handle_webhook_paid(payload, store=None, request_id=None):
 	cfg = config(store)
 	with Run(cfg.name, mode="Invoices", trigger="Webhook") as run:
-		so = find_sales_order(cfg, payload.get("id"), payload.get("name"))
-		if so:
-			# Refresh first: a paid event also carries the final status/edits,
-			# and `orders/updated` is not guaranteed to follow.
-			_refresh_existing_safe(cfg, so, payload, run=run)
-		else:
-			from .order import import_order
+		# Import/refresh owns freshness, order policy and the downstream
+		# invoice step. Never run a second ensure on an obsolete webhook payload.
+		from .order import import_order
 
-			so, _result = import_order(cfg, payload, run=run, trigger="Webhook")
+		so, result = import_order(cfg, payload, run=run, trigger="Webhook")
 		if not so:
 			return {"order": payload.get("name"), "result": "sales order not available"}
-
-		so.reload()
-		invoice = ensure_invoice(cfg, so, payload, run=run)
 	return {
 		"order": payload.get("name"),
 		"sales_order": so.name,
-		"invoice": invoice,
-		"result": "created" if invoice else "nothing to do",
+		"invoice": find_invoice(cfg, payload.get("id")),
+		"result": result,
 	}

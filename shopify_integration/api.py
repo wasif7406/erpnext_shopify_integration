@@ -290,6 +290,19 @@ def push_inventory(store):
 
 
 @frappe.whitelist()
+def compare_inventory(store):
+	"""Read-only comparison of ERPNext availability with Shopify locations."""
+	_check_store_permission(store, write=False)
+	if "System Manager" not in frappe.get_roles() and not frappe.has_permission(
+		constants.ITEM_MAP_DOCTYPE, "read"
+	):
+		frappe.throw(_("Not permitted to compare Shopify inventory."), frappe.PermissionError)
+	from .inventory import compare_inventory as _compare
+
+	return _compare(store)
+
+
+@frappe.whitelist()
 def push_item(item_code, store=None):
 	"""Push one ERPNext item to a store (used by the Item form / bench)."""
 	if not frappe.has_permission("Item", "read", doc=item_code):

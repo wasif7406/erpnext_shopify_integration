@@ -20,10 +20,59 @@ from .constants import (
 	STORE_FIELD,
 )
 from .exceptions import ShopifyConfigError
-from .order import find_sales_order
+from .fulfillment_rules import (
+	FulfillmentRuleError,
+	is_shipped_fulfillment,
+	plan_delivery_items,
+	plan_push_lines,
+	resolve_location,
+)
+from .order_policy import downstream_allowed
 from .payloads import order_note
 from .product import get_item_code
 from .utils import Run, log_error, now, site_datetime
+
+
+def _row_get(row, key, default=None):
+	"""Read either a Frappe child document or a plain mapping."""
+	if hasattr(row, "get"):
+		return row.get(key, default)
+	return getattr(row, key, default)
+
+
+def _allowed(cfg, so, outbound=False, run=None):
+	"""Ownership policy, checked immediately before inbound work or an outbound push."""
+	allowed = bool(downstream_allowed(cfg, so, outbound=True) if outbound else downstream_allowed(cfg, so))
+	if not allowed and run:
+		action = "fulfillment push" if outbound else "Shopify document creation"
+		run.note(f"{so.name}: {action} skipped by order processing policy")
+	return allowed
+
+
+def _so_item_rows(so):
+	rows = []
+	for item in getattr(so, "items", []) or []:
+		rows.append(
+			{
+				"name": str(_row_get(item, "name") or ""),
+				"item_code": str(_row_get(item, "item_code") or ""),
+				"line_id": str(_row_get(item, "shopify_line_item_id") or ""),
+			}
+		)
+	return rows
+
+
+def _mapped_order(cfg, order):
+	"""Shopify order lines with their ERPNext item mapping resolved for matching."""
+	lines = []
+	for raw in order.get("line_items") or []:
+		line = dict(raw)
+		line["item_code"] = get_item_code(cfg, raw) or ""
+		lines.append(line)
+	return {
+		"line_items": lines,
+		"fulfillments": order.get("fulfillments") or [],
+	}
 
 
 def find_delivery_note(cfg: StoreConfig, fulfillment_id):
@@ -46,10 +95,12 @@ def ensure_delivery_notes(cfg: StoreConfig, so, order: dict, run: Run | None = N
 		return []
 	if so.docstatus != 1:
 		return []
+	if not _allowed(cfg, so, run=run):
+		return []
 
 	created = []
 	for fulfillment in order.get("fulfillments") or []:
-		if (fulfillment.get("status") or "").lower() == "cancelled":
+		if not is_shipped_fulfillment(fulfillment):
 			continue
 		name = ensure_delivery_note(cfg, so, order, fulfillment, run=run)
 		if name:
@@ -58,6 +109,10 @@ def ensure_delivery_notes(cfg: StoreConfig, so, order: dict, run: Run | None = N
 
 
 def ensure_delivery_note(cfg: StoreConfig, so, order: dict, fulfillment: dict, run=None):
+	if not cfg.enabled or not cfg.pull_enabled or not cfg.create_delivery_note or cfg.dry_run:
+		return None
+	if so.docstatus != 1 or not is_shipped_fulfillment(fulfillment) or not _allowed(cfg, so, run=run):
+		return None
 	fulfillment_id = fulfillment.get("id")
 	if not fulfillment_id:
 		return None
@@ -67,7 +122,14 @@ def ensure_delivery_note(cfg: StoreConfig, so, order: dict, fulfillment: dict, r
 	from frappe.utils.synchronization import LockTimeoutError, filelock
 
 	try:
-		with filelock(f"shopify-dn-{cfg.name}-{fulfillment_id}", timeout=0):
+		# Two different Shopify fulfillments for one order must not both read
+		# the same pending quantity and each submit a Delivery Note for it.
+		with filelock(f"shopify-dn-order-{cfg.name}-{so.name}", timeout=0):
+			reload = getattr(so, "reload", None)
+			if callable(reload):
+				reload()
+			if so.docstatus != 1 or not _allowed(cfg, so, run=run):
+				return None
 			if find_delivery_note(cfg, fulfillment_id):
 				return None
 			return _create_delivery_note(cfg, so, order, fulfillment, run=run)
@@ -108,7 +170,14 @@ def _create_delivery_note(cfg: StoreConfig, so, order, fulfillment, run=None):
 	# This DN came *from* Shopify; never push it back as a fulfillment.
 	dn.flags.from_shopify = True
 
-	dn.items = _fulfillment_items(cfg, dn.items, fulfillment.get("line_items") or [], warehouse)
+	dn.items = _fulfillment_items(
+		cfg,
+		dn.items,
+		fulfillment.get("line_items") or [],
+		warehouse,
+		so_items=_so_item_rows(so),
+		run=run,
+	)
 
 	if not dn.items:
 		return None
@@ -132,73 +201,160 @@ def _posting_date(fulfillment):
 	return parsed.date() if parsed else getdate(nowdate())
 
 
-def _fulfillment_items(cfg: StoreConfig, dn_items, fulfillment_items, warehouse):
-	"""Keep only what this fulfillment actually shipped, at its location.
+def _fulfillment_items(cfg: StoreConfig, dn_items, fulfillment_items, warehouse, so_items=None, run=None):
+	"""Select exactly the pending rows this fulfillment shipped, safely.
 
-	The quantity is clamped to what is still pending on the Sales Order, so a
-	Shopify fulfillment can never over-ship an order that another system (PostEx)
-	already delivered in part.
+	Shopify line-item ids are authoritative. SKU/item-code matching is only a
+	unique fallback for legacy Sales Order lines without a stored id. Empty
+	fulfilment lines, ambiguous matches and duplicate lines are refused; a
+	positive requested quantity is capped at the pending amount so Shopify can
+	never over-ship what PostEx (or another DN) already delivered.
 	"""
-	if not fulfillment_items:
-		for item in dn_items:
-			item.warehouse = warehouse
-		return dn_items
+	so_meta = {str(row.get("name") or ""): row for row in (so_items or [])}
+	pending = []
+	for index, item in enumerate(dn_items or []):
+		so_detail = str(_row_get(item, "so_detail") or "")
+		line_id = str(_row_get(item, "shopify_line_item_id") or "")
+		if not line_id and so_detail:
+			line_id = str((so_meta.get(so_detail) or {}).get("line_id") or "")
+		pending.append(
+			{
+				"index": index,
+				"item_code": _row_get(item, "item_code"),
+				"pending_qty": _row_get(item, "qty"),
+				"line_id": line_id,
+			}
+		)
 
-	from .payloads import clamp_fulfillment_qty
-
-	remaining = list(fulfillment_items)
-	result = []
-	for dn_item in dn_items:
-		match = None
-		for line in remaining:
-			if get_item_code(cfg, line) == dn_item.item_code:
-				match = line
-				break
-		if not match:
+	lines = []
+	for raw in fulfillment_items or []:
+		lines.append(
+			{
+				"line_id": _row_get(raw, "id"),
+				"item_code": get_item_code(cfg, raw) or "",
+				"quantity": _row_get(raw, "quantity"),
+			}
+		)
+	plan = plan_delivery_items(pending, lines)
+	by_index = {row["index"]: row for row in plan}
+	kept = []
+	for index, item in enumerate(dn_items or []):
+		planned = by_index.get(index)
+		if not planned:
 			continue
-		remaining.remove(match)
-		dn_item.qty = clamp_fulfillment_qty(dn_item.qty, match.get("quantity"))
-		dn_item.warehouse = warehouse
-		if not dn_item.qty:
-			continue
-		result.append(dn_item)
-	return result
+		item.qty = planned["quantity"]
+		item.warehouse = warehouse
+		kept.append(item)
+		if planned["clamped"] and run:
+			run.note(
+				f"{_row_get(item, 'item_code', '')}: Shopify fulfillment requested {planned['requested_qty']:g}, "
+				f"capped to pending {planned['quantity']:g} to prevent over-delivery"
+			)
+	return kept
 
 
 # ---------------------------------------------------------------------------
 # Push: ERPNext Delivery Note -> Shopify fulfillment (opt-in)
 # ---------------------------------------------------------------------------
+def enqueue_delivery_note_push(doc, method=None):
+	"""Document hook: queue the Shopify push only after the DN commits.
+
+	The hook runs inside the Delivery Note's submit transaction. It must not
+	read and act on that uncommitted document, commit/rollback the caller's
+	transaction or call Shopify synchronously: queue a worker that reloads the
+	committed Delivery Note and rechecks every eligibility condition there.
+	"""
+	try:
+		if (
+			doc.docstatus != 1
+			or getattr(doc.flags, "from_shopify", False)
+			or _row_get(doc, FULFILLMENT_ID_FIELD)
+			or _row_get(doc, "is_return")
+		):
+			return
+		frappe.enqueue(
+			"shopify_integration.fulfillment.run_delivery_note_push",
+			queue="short",
+			enqueue_after_commit=True,
+			delivery_note=doc.name,
+		)
+	except Exception:
+		# Enqueue/log failure must never abort the ERPNext stock movement.
+		try:
+			log_error(
+				"Shopify: could not queue fulfillment push",
+				f"{getattr(doc, 'name', '')}\n{frappe.get_traceback()}",
+				"Delivery Note",
+				getattr(doc, "name", None),
+			)
+		except Exception:
+			pass
+
+
+def run_delivery_note_push(delivery_note):
+	"""Post-commit worker: reload the committed DN, then run the guarded push."""
+	if not delivery_note:
+		return
+	try:
+		doc = frappe.get_doc("Delivery Note", delivery_note)
+	except Exception:
+		return
+	if doc.docstatus != 1 or _row_get(doc, "is_return") or getattr(doc.flags, "from_shopify", False):
+		return
+	if _row_get(doc, FULFILLMENT_ID_FIELD):
+		return
+	push_delivery_note(doc)
+
+
 def push_delivery_note(doc, method=None):
-	"""Mark the Shopify order fulfilled when a Delivery Note is submitted.
+	"""Mark the Shopify order fulfilled when a committed Delivery Note is pushed.
 
 	Off by default (`Push Fulfillment from Delivery Note`). It is deliberately
 	defensive: a Shopify error is logged and never blocks the Delivery Note,
 	because the ERPNext stock movement is the source of truth.
 	"""
-	if getattr(doc.flags, "from_shopify", False) or doc.get(FULFILLMENT_ID_FIELD):
+	if getattr(doc.flags, "from_shopify", False) or _row_get(doc, FULFILLMENT_ID_FIELD):
 		return
-	if doc.docstatus != 1:
-		return
-
-	sales_order = _sales_order_of(doc)
-	if not sales_order:
-		return
-
-	so = frappe.get_doc("Sales Order", sales_order)
-	store_name = so.get(STORE_FIELD) or doc.get(STORE_FIELD)
-	if not store_name:
-		return
-
-	cfg = StoreConfig(store_name)
-	if not cfg.enabled or not cfg.push_enabled or not cfg.push_fulfillment or cfg.dry_run:
-		return
-	if not so.get(ORDER_ID_FIELD):
+	if doc.docstatus != 1 or _row_get(doc, "is_return"):
 		return
 
 	from frappe.utils.synchronization import LockTimeoutError, filelock
 
+	so = None
 	try:
-		with filelock(f"shopify-push-dn-{doc.name}", timeout=0):
+		sales_order = _sales_order_of(doc)
+		if not sales_order:
+			return
+		so = frappe.get_doc("Sales Order", sales_order)
+		if so.docstatus != 1:
+			return
+
+		store_name = so.get(STORE_FIELD) or _row_get(doc, STORE_FIELD)
+		if not store_name:
+			return
+
+		cfg = StoreConfig(store_name)
+		if not cfg.enabled or not cfg.push_enabled or not cfg.push_fulfillment or cfg.dry_run:
+			return
+		if not _allowed(cfg, so, outbound=True):
+			return
+		order_id = so.get(ORDER_ID_FIELD)
+		if not order_id:
+			return
+
+		# Serialize by Shopify order, not only by Delivery Note: two DNs for
+		# one order must not both read the same remaining Shopify quantity and
+		# push twice. Re-check the claimed fulfillment id inside the lock.
+		with filelock(f"shopify-push-order-{cfg.name}-{order_id}", timeout=0):
+			if _row_get(doc, FULFILLMENT_ID_FIELD) or frappe.db.get_value(
+				"Delivery Note", doc.name, FULFILLMENT_ID_FIELD
+			):
+				return
+			reload = getattr(so, "reload", None)
+			if callable(reload):
+				reload()
+			if so.docstatus != 1 or not _allowed(cfg, so, outbound=True):
+				return
 			_push_delivery_note(cfg, so, doc)
 	except LockTimeoutError:
 		return
@@ -206,13 +362,24 @@ def push_delivery_note(doc, method=None):
 		frappe.db.rollback()
 		log_error(
 			"Shopify: could not push fulfillment",
-			f"{doc.name} / {so.name}\n{frappe.get_traceback()}",
+			f"{doc.name} / {getattr(so, 'name', '')}\n{frappe.get_traceback()}",
 			"Delivery Note",
 			doc.name,
 		)
 
 
 def _push_delivery_note(cfg, so, dn):
+	dn_items = [
+		{
+			"item_code": _row_get(item, "item_code"),
+			"qty": _row_get(item, "qty"),
+			"so_detail": _row_get(item, "so_detail"),
+		}
+		for item in dn.items
+	]
+	if not dn_items:
+		raise FulfillmentRuleError(f"Delivery Note {dn.name} has no items to push to Shopify.")
+
 	client = ShopifyClient(cfg)
 	order = client.order(so.get(ORDER_ID_FIELD))
 	if not order:
@@ -220,21 +387,19 @@ def _push_delivery_note(cfg, so, dn):
 	if order.get("cancelled_at"):
 		return
 
-	order_lines = order.get("line_items") or []
-	line_items = []
-	for dn_item in dn.items:
-		line_id, so_item = _line_id_for(cfg, so, dn_item, order_lines)
-		if not line_id:
-			continue
-		line_items.append({"id": line_id, "quantity": dn_item.qty})
-
-	if not line_items:
-		return
-
-	fulfillment = {"notify_customer": False, "line_items": line_items}
+	# Validate every line and the Shopify remaining quantity before mutating
+	# anything or making the fulfillment POST. Ambiguity or over-fulfillment
+	# raises for manual review instead of silently skipping or over-shipping.
+	line_items = plan_push_lines(dn_items, _so_item_rows(so), _mapped_order(cfg, order))
 	location_id = _location_for(cfg, so, dn)
-	if location_id:
-		fulfillment["location_id"] = str(location_id)
+
+	fulfillment = {
+		"notify_customer": False,
+		"line_items": [
+			{"id": line["line_id"], "quantity": line["quantity"]} for line in line_items
+		],
+		"location_id": str(location_id),
+	}
 	tracking_numbers = [
 		value
 		for value in (dn.get("tracking_number"), dn.get("tracking_no"), dn.get("lr_no"))
@@ -246,7 +411,7 @@ def _push_delivery_note(cfg, so, dn):
 	response = client.post(f"orders/{so.get(ORDER_ID_FIELD)}/fulfillments.json", {"fulfillment": fulfillment}) or {}
 	saved = response.get("fulfillment") or {}
 	if not saved.get("id"):
-		return
+		raise FulfillmentRuleError("Shopify did not return a fulfillment id; Delivery Note remains unordered.")
 
 	frappe.db.set_value(
 		"Delivery Note",
@@ -264,54 +429,31 @@ def _push_delivery_note(cfg, so, dn):
 
 
 def _sales_order_of(dn):
+	names = set()
 	for item in dn.items:
-		if item.get("against_sales_order"):
-			return item.get("against_sales_order")
-		if item.get("so_detail"):
-			name = frappe.db.get_value("Sales Order Item", item.get("so_detail"), "parent")
-			if name:
-				return name
-	return None
-
-
-def _line_id_for(cfg, so, dn_item, order_lines):
-	so_item = None
-	if dn_item.get("so_detail"):
-		so_item = frappe.db.get_value(
-			"Sales Order Item",
-			dn_item.get("so_detail"),
-			["name", "item_code", "shopify_line_item_id"],
-			as_dict=True,
+		name = _row_get(item, "against_sales_order")
+		if not name and _row_get(item, "so_detail"):
+			name = frappe.db.get_value("Sales Order Item", _row_get(item, "so_detail"), "parent")
+		if name:
+			names.add(str(name))
+	if len(names) > 1:
+		raise FulfillmentRuleError(
+			f"Delivery Note {dn.name} spans multiple Sales Orders ({', '.join(sorted(names))}); "
+			"one Shopify fulfillment cannot represent them."
 		)
-	if not so_item:
-		so_item = next((row for row in so.items if row.item_code == dn_item.item_code), None)
-
-	if so_item:
-		line_id = so_item.get("shopify_line_item_id")
-		if line_id:
-			return str(line_id), so_item
-
-	item_code = dn_item.item_code
-	for line in order_lines:
-		if line.get("sku") == item_code:
-			return str(line.get("id")), so_item
-		mapped = get_item_code(cfg, line)
-		if mapped == item_code:
-			return str(line.get("id")), so_item
-	return None, so_item
+	return next(iter(names)) if names else None
 
 
 def _location_for(cfg, so, dn):
-	warehouses = {item.warehouse for item in dn.items if item.get("warehouse")}
-	for row in cfg.store.warehouse_mapping or []:
-		if row.company != so.company:
-			continue
-		if row.warehouse in warehouses:
-			return row.shopify_location_id
-	rows = [row for row in cfg.store.warehouse_mapping or [] if row.company == so.company]
-	if len(rows) == 1:
-		return rows[0].shopify_location_id
-	return None
+	mappings = [
+		{
+			"warehouse": _row_get(row, "warehouse"),
+			"location_id": _row_get(row, "shopify_location_id"),
+		}
+		for row in cfg.store.warehouse_mapping or []
+		if _row_get(row, "company") == so.company
+	]
+	return resolve_location([_row_get(item, "warehouse") for item in dn.items], mappings)
 
 
 def _log_push_run(cfg, dn, fulfillment):
@@ -339,14 +481,12 @@ def _log_push_run(cfg, dn, fulfillment):
 def handle_webhook_fulfilled(payload, store=None, request_id=None):
 	cfg = config(store)
 	with Run(cfg.name, mode="Delivery Notes", trigger="Webhook") as run:
-		so = find_sales_order(cfg, payload.get("id"), payload.get("name"))
-		if not so:
-			from .order import import_order
+		# Import/refresh owns freshness, order policy and the downstream step.
+		# Calling ensure_delivery_notes again here would act on an obsolete
+		# payload after import_order has already processed the current revision.
+		from .order import import_order
 
-			so, _result = import_order(cfg, payload, run=run, trigger="Webhook")
+		so, result = import_order(cfg, payload, run=run, trigger="Webhook")
 		if not so:
 			return {"order": payload.get("name"), "result": "sales order not available"}
-
-		so.reload()
-		created = ensure_delivery_notes(cfg, so, payload, run=run)
-	return {"order": payload.get("name"), "sales_order": so.name, "delivery_notes": created}
+	return {"order": payload.get("name"), "sales_order": so.name, "result": result}

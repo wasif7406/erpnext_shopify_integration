@@ -46,7 +46,7 @@ doc_events = {
 	},
 	# Opt-in reverse direction: mark the Shopify order fulfilled.
 	"Delivery Note": {
-		"on_submit": "shopify_integration.fulfillment.push_delivery_note",
+		"on_submit": "shopify_integration.fulfillment.enqueue_delivery_note_push",
 	},
 }
 

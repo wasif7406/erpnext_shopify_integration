@@ -56,7 +56,7 @@ def receive(store=None, key=None):
 	if webhook_id:
 		duplicate = frappe.db.get_value(
 			WEBHOOK_LOG_DOCTYPE,
-			{"shopify_webhook_id": webhook_id, "status": ("in", ["Queued", "Running", "Success"])},
+			{"store": store_doc.name, "shopify_webhook_id": webhook_id, "status": ("in", ["Queued", "Running", "Success"])},
 			["name", "modified", "status"],
 			as_dict=True,
 			order_by="creation desc",

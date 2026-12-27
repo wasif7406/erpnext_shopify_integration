@@ -202,62 +202,131 @@ Fallbacks never cross a company boundary.
 
 ## 7. Flows
 
+### 7.0 Order policy, the Order Sync Record and review
+
+Every order import runs under `order_rules` + `order_policy`:
+
+* **`Shopify Order Sync Record`** (one per `(store, shopify_order_id)`, keyed
+  `SHOP-<digest>`, autoname, no trash) is the permanent audit trail: source
+  revision and hash, commercial/ERP/address hash baseline, payment
+  classification (`order_money.assess`: COD / Prepaid / Partial / Free /
+  Unknown with the verified amounts), processing owner
+  (Automatic → Courier for COD/Partial, Shopify for prepaid; Courier for any
+  order PostEx has already booked; Manual otherwise), status
+  (Processing / Verified / Needs Review / Cancellation Requested / Cancelled /
+  Kept ERP Order / Skipped) and reason. It is written only by the sync worker
+  (a write token is required by the controller) and is read-only in the desk.
+* **Stale protection**: a payload whose `updated_at` revision is older than the
+  last processed revision is ignored without a write; an equal revision with a
+  different content hash triggers a fresh fetch from Shopify before anything is
+  written.
+* **Verification before booking**: `policy.verify` re-reads the submitted SO
+  and records the accepted hashes. `policy.booking_amount` is the single
+  amount PostEx may collect: it requires a Verified record, PKR, Courier
+  ownership, an unmoved SO, a verified shipping address and an amount that
+  matches the payment type (COD = grand total, Prepaid = 0, Partial = the
+  outstanding part). Anything else fails closed — PostEx's
+  `shopify_integration.order_policy.booking_amount` bridge refuses to book.
+* **Manual review** (`order_review`, whitelisted POST): a manager can Keep the
+  ERP order, Apply the latest Shopify edit or Cancel the Sales Order. Every
+  action is checked against a fresh fetch under the same per-order lock, with a
+  stale-`modified` guard; `rules.protected` (booked / dispatched / billed) can
+  never be bypassed. `Needs Review` outcomes notify the store owner and
+  Administrator (deduplicated per outcome+reason).
+* A `ReviewRequired` failure resolves the transient `Shopify Import Retry`
+  row: review lives in the Order Sync Record, not in the retry queue.
+
 ### 7.1 Pull: order
 
-`webhook orders/create|updated` or the 15-minute poll → `order.import_order`:
+`webhook orders/create|updated` or the 15-minute poll → `order.import_order`
+(inside a per-order `filelock`, sharing `postex-book-<SO>` with PostEx):
 
-1. dedupe by `(store, shopify_order_id)`; adopt a legacy row;
+1. dedupe by `(store, shopify_order_id)`; adopt a legacy row only when its
+   ownership is unambiguous (frozen/history-guarded, single store, company
+   match); duplicates raise for review instead of adopting;
 2. resolve company;
-3. ensure customer (create/update + addresses + contact) if `pull_customers`,
+3. refunds embedded in the payload are recorded first
+   (`refund.sync_refunds`) — a refund present on an uncancelled order puts the
+   order into review, never automatic posting;
+4. ensure customer (create/update + addresses + contact) if `pull_customers`,
    else use the mapping / default customer;
-4. ensure items: `Shopify Item Map` is authoritative. When `pull_products`
+5. ensure items: `Shopify Item Map` is authoritative. When `pull_products`
    is off (default), an order containing an unmapped product is **skipped**
    as a whole; nothing is auto-created. When it is on, missing products are
    fetched once and Items are created;
-5. build the Sales Order: net rates (discounts and included tax removed),
+6. build the Sales Order: net rates (discounts and included tax removed),
    `Actual` tax rows from the store/company mapping, dummy price list and tax
    category, currency conversion when needed, and the merchant's `order.note`
-   into `custom_shopify_note`;
-6. submit and commit;
-7. run opt-in downstream steps: invoice when paid and enabled; delivery notes
-   for fulfillments when enabled; cancellation when cancelled and enabled.
+   into `custom_shopify_note`. The total is verified against the Shopify
+   payment (`order_money.assess`) before submit, and re-verified from a fresh
+   read before the commit;
+7. submit and commit;
+8. run opt-in downstream steps, each gated by
+   `order_policy.downstream_allowed` (processing owner): invoice when paid and
+   enabled; delivery notes for fulfillments when enabled; cancellation when
+   cancelled and enabled. A Shopify-side payment fetch
+   (`orders/{id}/transactions.json`) is done for paid / partial / refunded
+   orders before the money decision.
 
 A line without an item and `pull_products` off fails the whole order with the
 missing SKU: a partial order would silently change the customer's invoice.
+Line-quantity edits (`current_quantity < quantity`) are flagged for review;
+they are only applied through the explicit **Apply latest edit** action.
 
 `refresh_existing` (every webhook/poll for an order that already exists) re-copies
 the status and the note. The note is normally typed *after* the order is placed,
 so a create-only copy would be empty forever; the field is only written when it
 changed, and the change is also recorded as a timeline comment. `note_attributes`
-and `customer.note` are deliberately not synced.
+and `customer.note` are deliberately not synced. Booked / dispatched / billed
+orders never take an automatic edit; local ERPNext changes or address/phone
+changes hold the order for review instead of overwriting.
 
 ### 7.2 Pull: invoice
 
-`orders/paid` (or an import of a paid order) → `invoice.ensure_invoice`:
+`orders/paid` (or an import of a paid order) → `invoice.ensure_invoice`, only
+when the processing owner allows Shopify-side documents:
 
 * skip unless `create_sales_invoice` and the SO is submitted;
 * dedupe `(store, shopify_order_id)`, lock per order;
 * `make_sales_invoice`, posting date per company basis, series, cost center;
+  an invoice that would move stock or differ from the verified order total is
+  refused before submit;
 * submit, then optionally create a Payment Entry into the company's cash/bank
-  account (`get_payment_entry`, allocated to the invoice).
+  account (`get_payment_entry`, allocated to the invoice); a resumed payment
+  re-checks invoice ownership and total first.
 
-The invoice does **not** move stock; Delivery Notes do.
+The invoice does **not** move stock; Delivery Notes do. The webhook handlers
+never run a second ensure on the payload: import/refresh owns freshness and
+the downstream decision, so a stale payload cannot create documents.
 
 ### 7.3 Pull: delivery note
 
-`orders/fulfilled|partially_fulfilled` → `fulfillment.ensure_delivery_notes`:
+`orders/fulfilled|partially_fulfilled` → `fulfillment.ensure_delivery_notes`,
+only when the processing owner allows Shopify-side documents:
 
 * one DN per fulfillment, dedupe `(store, shopify_fulfillment_id)`;
 * posting date = fulfillment `created_at`;
-* items = only the fulfilled lines, warehouse from the location mapping;
-* submit, commit.
+* items = only the fulfilled lines (`fulfillment_rules`: exact Shopify line id
+  first, unique SKU fallback only for legacy rows, ambiguous or duplicate
+  mappings refused, over-fulfilment clamped to the pending quantity and
+  noted), warehouse from the location mapping;
+* submit, commit; per-order lock so two fulfillments cannot both read the same
+  pending quantity. Non-success fulfillment statuses
+  (`pending/open/failure/failed/error/cancelled/restocked`) never ship.
 
 ### 7.4 Pull: cancellation
 
-`orders/cancelled` → cancel the SO only when no invoice and no DN exist. A
-documented order keeps its sale and only gets `shopify_order_status =
-cancelled`. A cancel blocked by ERPNext (e.g. Closed status) is logged and
-leaves the status stamp.
+`orders/cancelled` → `_cancellation`: the ERPNext Sales Order is cancelled
+when `cancel_sales_order` is on (or a manager presses **Cancel Sales Order**
+in the review) and nothing has moved — no invoice, no Delivery Note, no
+courier history, no booking doubt. Protected orders are held as
+`Cancellation Requested` with a notification instead of being forced. When
+PostEx has a tracking number, the booking cancellation is verified separately:
+PostEx's own auto-cancel setting stays in charge, and the outcome is reported,
+never assumed. The Shopify order status is always stamped. Cancelling a
+Shopify fulfilment only cancels a Delivery Note the connector itself created
+for this order (store, order id, company, exclusive SO ownership all checked);
+anything else goes to review rather than reversing stock automatically.
 
 ### 7.5 Push: items
 
@@ -272,15 +341,22 @@ leaves the status stamp.
 
 ### 7.5.1 Push: fulfillment
 
-`Delivery Note.on_submit` → `fulfillment.push_delivery_note` when
-`Push Fulfillment from Delivery Note` is on:
+`Delivery Note.on_submit` → `fulfillment.enqueue_delivery_note_push` (hooks)
+queues `run_delivery_note_push` with `enqueue_after_commit=True`. The hook
+does no reads, writes or API calls inside the submit transaction; the worker
+reloads the committed DN and rechecks every condition:
 
-* skipped for a DN that came *from* Shopify (`flags.from_shopify`) or already
-  carries `shopify_fulfillment_id`;
+* skipped for a DN that came *from* Shopify (`flags.from_shopify`), a return,
+  or one that already carries `shopify_fulfillment_id`;
+* ownership: only stores whose processing policy allows outbound pushes;
 * the line ids come from `Sales Order Item.shopify_line_item_id`, else are
-  matched by SKU against the live Shopify order;
-* one `orders/{id}/fulfillments.json` POST, location from the warehouse map;
-* the returned fulfillment id is stamped on the DN.
+  matched by unique SKU against the live Shopify order; ambiguous mappings,
+  unmapped lines or over-fulfilment are refused before the POST;
+* one `orders/{id}/fulfillments.json` POST, location from the warehouse map
+  (an absent or ambiguous location mapping refuses the push rather than
+  fulfilling from a guessed location);
+* the returned fulfillment id is stamped on the DN; a per-order filelock
+  prevents two DNs from both pushing.
 
 A Shopify error is logged and never blocks the Delivery Note: the ERPNext stock
 movement is the source of truth.
@@ -288,19 +364,57 @@ movement is the source of truth.
 ### 7.6 Push: inventory
 
 Every 5 minutes, each store that is due (`inventory_sync_frequency`) pushes
-changed `(warehouse, item)` pairs:
+changed `(warehouse, item)` pairs per Shopify location mapping:
 
-* joins `Shopify Item Map` with `Bin`, only `Bin.modified > inventory_synced_on`;
-* `available = actual_qty − reserved_qty`;
-* `POST inventory_levels/set.json` per location mapping;
-* `inventory_synced_on` stamped on success, so the next run is small;
-* `inventory_item_id` is fetched once per variant and cached on the map.
+* `Shopify Inventory Checkpoint` (one row per store/item-map/location) records
+  the last success, failure, retry time and config signature — the change
+  signal is `(store, map, location)`-independent and survives restarts;
+* `available = actual_qty − reserved_qty − safety_stock` (per-mapping safety
+  stock), floored at 0, clamping noted on the checkpoint;
+* a `Bin`-less item is published as zero **only** when the mapped Item is a
+  proven stock item; disabled items, templates and missing items are failures,
+  never silent zeros;
+* one Shopify location mapped twice, or two locations of one company sharing
+  a leaf warehouse, blocks both mappings instead of double-publishing;
+* `POST inventory_levels/set.json` per location; failures retry with backoff
+  (unmapped daily), a manual **Push Inventory Now** forces a re-check without
+  bypassing any protection;
+* `inventory_synced_on` stamped on success; `inventory_item_id` fetched once
+  per variant and cached on the map;
+* `api.compare_inventory` is a read-only full comparison for review.
 
-### 7.7 Backfill
+### 7.7 Backfill and polling
 
 `sync_old_orders` flag or `api.sync_old_orders(store, from, to)` paginates
-`orders.json?created_at_min/max` and imports each order. The flag is cleared
-after the run so the scheduler does not repeat it.
+`orders.json?created_at_min/max` and imports each order. The window is bounded
+at the start of the run (`updated_at_max`), the page cursor is stored with its
+window and only advanced after a whole page is handled, a deliberate range
+change resets the checkpoint, and dry runs never write cursors. The flag is
+cleared only after a completed run, so a budget-exhausted run resumes from the
+last completed page instead of skipping orders. The 15-minute poll uses the
+same checkpoint scheme for its incremental window. Page sizes stay small
+(≤10) so per-order transaction reads always fit the request budget.
+
+### 7.8 Refunds (manual reconciliation)
+
+Every Shopify refund is recorded once (`Shopify Refund Record` + transaction,
+line and action child tables) with verified amounts. The record **never
+creates or changes accounting documents**: an operator links an existing
+submitted credit note / return note (or ignores the refund with a reason).
+Changed sources go back to review, stale screens are rejected by a
+`modified` token, a credit note / return note belongs to at most one refund,
+and PostEx-managed orders surface their booking/return references as warnings
+that require an acknowledgement note. Orders carrying refunds are never
+posted automatically; partial/prepaid courier settlements are likewise held
+for manual reconciliation by the PostEx evidence verifier.
+
+### 7.9 Product mapping workspace
+
+The `/app/shopify-product-mapping` desk page (per store, via route options)
+previews the Shopify catalogue against ERPNext items and offers one-click
+confirmation of unambiguous exact-SKU matches. Preview never writes; bulk
+confirm refuses existing owners, conflicts and stale catalogues, and requires
+Item Map write permission.
 
 ---
 
@@ -314,7 +428,9 @@ after the run so the scheduler does not repeat it.
 | Two customers / items for one Shopify id | per-customer `filelock` that waits instead of proceeding, plus a unique index on the mapping tables |
 | Duplicate webhook delivery | `X-Shopify-Webhook-Id` existing log is acknowledged and ignored |
 | Two cron ticks for one store | `filelock("shopify-<kind>-<store>")`, timeout 0 |
-| A broken order blocks the queue | errors are recorded in `Shopify Import Retry` and replayed with backoff; the poll continues |
+| A broken order blocks the queue | errors are recorded in `Shopify Import Retry` and replayed with backoff; the poll continues; review-needed orders live in the Order Sync Record instead |
+| Shopify edits race a booking | the import shares the `postex-book-<SO>` lock with PostEx booking; a stale Shopify revision is ignored before any write |
+| Two workers book/verify one order | `policy.start` commits a Processing stamp before any work; `booking_amount` takes a locking read of the record |
 | A failed async webhook job is lost | sweeper replays `Shopify Webhook Log` rows in `Error` / stale `Queued` (capped attempts) |
 | Poll window skipped after a crash | `last_order_sync_on` only advances when the poll completed |
 | API budget blowout | one `RequestBudget` per run, shared by every client call; the run stops cleanly and reports `budget exhausted` |

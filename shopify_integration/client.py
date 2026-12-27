@@ -146,16 +146,25 @@ class ShopifyClient:
 		return self._request("DELETE", path, payload=payload)
 
 	# -- pagination -------------------------------------------------------
-	def paginate(self, path: str, resource_key: str, params=None, page_limit: int = 250):
-		"""Yield items from a cursor-paginated list endpoint.
+	def iter_pages(
+		self, path: str, resource_key: str, params=None, page_limit: int = 250, cursor=None
+	):
+		"""Yield `(items, next_cursor)` one complete response page at a time.
 
 		Shopify returns the next cursor in the `Link` header, not in the body.
 		Only `limit` + `page_info` are sent on subsequent calls; the API
 		documents that any other filter is ignored once a cursor is used.
+		A caller may pass a previously saved cursor to resume exactly that
+		query window without replaying earlier pages.
 		"""
 		params = dict(params or {})
 		params.setdefault("limit", page_limit)
-		cursor = None
+		cursor = str(cursor or "").strip() or None
+		# A cursor is only ever a `page_info` query value on this fixed path;
+		# refuse anything that looks like a URL or an injected header.
+		if cursor and ("://" in cursor or any(char in cursor for char in "\r\n")):
+			raise ValueError("invalid Shopify page cursor")
+		seen = {cursor} if cursor else set()
 		while True:
 			call_params = {"limit": params["limit"]}
 			if cursor:
@@ -164,12 +173,28 @@ class ShopifyClient:
 				call_params.update({k: v for k, v in params.items() if k != "limit"})
 
 			data = self.get(path, call_params) or {}
-			for item in data.get(resource_key) or []:
-				yield item
+			items = list(data.get(resource_key) or [])
+			next_cursor = _next_page_info(
+				self.last_headers.get("Link") or self.last_headers.get("link")
+			)
+			if next_cursor:
+				if "://" in next_cursor or any(char in next_cursor for char in "\r\n"):
+					raise ShopifyClientError("Shopify returned an invalid page cursor.")
+				if next_cursor in seen:
+					raise ShopifyClientError("Shopify returned a repeated page cursor.")
+				seen.add(next_cursor)
+			yield items, next_cursor
 
-			cursor = _next_page_info(self.last_headers.get("Link") or self.last_headers.get("link"))
-			if not cursor:
+			if not next_cursor:
 				break
+			cursor = next_cursor
+
+	def paginate(self, path: str, resource_key: str, params=None, page_limit: int = 250):
+		"""Yield items from a cursor-paginated list endpoint."""
+		for items, _next_cursor in self.iter_pages(
+			path, resource_key, params=params, page_limit=page_limit
+		):
+			yield from items
 
 	# -- convenience ------------------------------------------------------
 	def shop(self):

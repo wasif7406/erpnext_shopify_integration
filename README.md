@@ -209,7 +209,7 @@ Enable Shopify → ERPNext          [ ]   # pull master
   Pull Products                   [ ]   # explicit item map only
   Create Sales Invoice when Paid  [ ]
   Create Delivery Note            [ ]
-  Cancel Sales Order              [ ]
+  Cancel Sales Order              [x]   # on by default; see 4.1.2
 
 Enable ERPNext → Shopify          [ ]   # push master
   Push New Items                  [ ]
@@ -219,9 +219,16 @@ Enable ERPNext → Shopify          [ ]   # push master
   Push Inventory                  [ ]
 ```
 
+**Order Processing** (Automatic / Courier / Shopify / Manual, default
+Automatic) decides who owns the order after import: Automatic gives PostEx COD
+and partial orders to the courier workflow and prepaid orders to Shopify
+processing; Courier hands everything to the courier workflow; Shopify keeps
+this connector in charge; Manual holds every order for review.
+
 Turning a master switch on does **not** automatically turn sub-features on
-except the pull defaults above; invoice / delivery-note / cancellation are
-always opt-in.
+except the pull defaults above; invoice / delivery-note are always opt-in.
+Cancellation is on by default but only ever cancels an order nothing has
+moved against (see 4.1.2).
 
 ### 3.5 Marketing consent (subscriber list)
 
@@ -278,7 +285,10 @@ distribution without writing.
 
 Webhooks are the primary path; the 15-minute poll is the safety net and uses
 `updated_at_min` with a small overlap, so a missed delivery is picked up without
-re-importing the catalogue.
+re-importing the catalogue. Poll and backfill windows are bounded at the start
+of the run and their page cursors are saved with the window: a run that runs
+out of request budget resumes from the last completed page on the next tick —
+orders are never skipped, and a dry run writes no cursor.
 
 Every cron job takes `filelock("shopify-<kind>-<store>")`, so the 15-minute
 poll, the retry queue, a manual **Poll Orders Now** and inventory push can never
@@ -301,7 +311,14 @@ lock inside `import_order`, which is the granularity that matters.
 * Item and Customer: `Shopify Item Map` / `Shopify Customer Map`, unique per
   store (enforced by a unique index, see patch `v0_2.unique_map_indexes`).
 * Webhook: `X-Shopify-Webhook-Id`; a repeated delivery is acknowledged and
-  ignored, and `attempts` caps the automatic replay.
+  ignored, and `attempts` caps the automatic replay. A stale order payload
+  (older `updated_at` than the last processed revision) is ignored before any
+  write.
+* Order Sync Record: one permanent row per `(store, shopify_order_id)`, named
+  by a deterministic key, written only by the sync worker.
+* Refund Record: one row per `(store, shopify_refund_id)`; a credit note or
+  return note can be linked to at most one refund.
+* Inventory Checkpoint: one row per `(store, item map, Shopify location)`.
 
 ### 4.1.1 Failures are retried
 
@@ -311,6 +328,53 @@ backoff (6 attempts). A `Skipped` row means a product has no explicit Item Map:
 it is retried once a day, so adding the mapping makes the order import itself.
 A failed webhook delivery — Shopify never retries after a `200` — is replayed
 every 15 minutes (5 attempts). **Shopify Orders Not Imported** is the worklist.
+
+An order that needs a **human decision** (total mismatch, protected edit,
+cancellation conflict, refund present, duplicate order) is not retried
+blindly: it is marked **Needs Review** on its `Shopify Order Sync Record` with
+the reason, the store owner and Administrator are notified (deduplicated per
+outcome), and the record stays open until someone decides.
+
+### 4.1.2 Order review, booking amounts and refunds
+
+Every order gets a **Shopify Order Sync Record**: the permanent audit trail of
+what Shopify said, what ERPNext holds, the payment classification
+(COD / Prepaid / Partial / Free, with verified amounts from Shopify
+transactions) and who owns processing. From that record a manager can:
+
+* **Keep ERP order** — hold this Shopify revision as-is, no automatic changes;
+* **Apply latest edit** — re-import quantities/taxes after checking the order
+  is not booked, dispatched or billed (that protection is never bypassed);
+* **Cancel Sales Order** — cancel an unmoved ERPNext order after Shopify
+  cancelled, without touching a courier booking.
+
+The **collection amount** PostEx books is decided here, not by the raw order
+total: `order_policy.booking_amount` requires a verified record and returns
+the amount that matches the payment type — the full total for COD, `0` for
+prepaid, the outstanding part for partial payments. If the Shopify app is
+missing, changed or on hold, PostEx's bridge **refuses to book** instead of
+guessing. Partial and prepaid courier settlements are held for manual
+reconciliation, so a Shopify-collected share is never counted again as
+courier cash.
+
+**Refunds are manual.** Every Shopify refund is recorded on a
+`Shopify Refund Record` with its verified transactions and amounts; the
+connector never creates credit notes, return notes or ledger entries. An
+operator links an existing submitted credit note / return note (with an
+acknowledgement note when amounts or PostEx references warn), or ignores the
+refund with a reason. An order that carries a refund is never posted
+automatically.
+
+**Inventory** pushes per Shopify location with a checkpoint per
+store / item map / location: safety stock, retry backoff, overlap blocking
+(two locations sharing a warehouse refuse to publish rather than
+double-count), and zero published for a Bin-less item only when it is a
+proven stock item. **Push Inventory Now** re-checks everything without
+bypassing the protections; `api.compare_inventory` is a read-only comparison.
+
+The **product mapping workspace** (`/app/shopify-product-mapping`) previews
+the Shopify catalogue against ERPNext items and confirms unambiguous
+exact-SKU matches in one click; ambiguous or already-mapped rows stay manual.
 
 ### 4.2 Posting dates
 
@@ -432,8 +496,11 @@ python -m pytest shopify_integration/tests -q
   did it; items, prices, stock and (optionally) fulfilments are pushed. Creating
   Shopify orders from ERPNext needs a checkout/price-list workflow and is out
   of scope for v0.1.
-* **No refunds/credit notes** from Shopify refunds. A refunded order stays
-  un-invoiced; a delivered-then-refunded order needs a manual credit note.
+* **Refunds are recorded, not posted.** A Shopify refund creates a
+  `Shopify Refund Record` and waits for a manual link to an existing credit
+  note / return note (see 4.1.2). The connector never writes ledgers, stock or
+  payments for a refund, and partial/prepaid courier settlements are likewise
+  reconciled by hand.
 * **The order note is mirrored, not merged.** Shopify's `order.note` (the
   merchant's Notes panel — "Call before delivery") is copied into
   `custom_shopify_note` on the Sales Order, and onto the invoice and delivery
@@ -451,3 +518,10 @@ python -m pytest shopify_integration/tests -q
 * **Product options**: up to 3 options (Shopify's limit); more are ignored.
 * **Webhook key** is generated once and read-only. Deleting and re-creating a
   store produces a new key, so press Register Webhooks again.
+* **Deploying with the PostEx app**: the booking-amount bridge and the
+  settlement hold are matched pairs. Update both apps in the same maintenance
+  window (pause auto booking and the order jobs first, `bench migrate`,
+  rebuild assets, restart, then verify one store's Order Processing policy and
+  one COD + one partial order end to end before re-enabling auto booking).
+  This workspace has no bench: the suite here is pure/mocked and cannot prove
+  Frappe v16 schema sync, worker locks or GL/stock behaviour on the live site.

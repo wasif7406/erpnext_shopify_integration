@@ -7,11 +7,19 @@ legacy `Customer.shopify_customer_id` field is kept up to date for reports but
 is only trusted for the store that predates this app.
 """
 
+import json
+
 import frappe
 from frappe import _
 from frappe.utils import cint
 
 from .config import StoreConfig, legacy_store_name
+from .customer_quality import (
+	address_matches_payload,
+	normalize_pakistan_phone,
+	order_warnings,
+	phone_quality,
+)
 from .constants import (
 	ADDRESS_ID_FIELD,
 	CONSENT_SUBSCRIBED,
@@ -27,13 +35,95 @@ from .constants import (
 )
 from .exceptions import ShopifyRetryableError
 from .payloads import consent_from_payload
-from .utils import normalize_phone
+from .utils import log_error
+
+
+# ---------------------------------------------------------------------------
+# Phone / history helpers
+# ---------------------------------------------------------------------------
+def _raw_order_phone(payload, order, *, include_shipping=False):
+	payload = payload or {}
+	order = order or {}
+	customer = order.get("customer") or {}
+	raw = payload.get("phone") or customer.get("phone") or order.get("phone")
+	if not raw and include_shipping:
+		raw = (order.get("shipping_address") or {}).get("phone")
+	return raw
+
+
+def _stored_phone(raw):
+	"""Normalize a valid Pakistan number; keep an invalid original verbatim."""
+	info = phone_quality(raw)
+	if info["valid"]:
+		return info["normalized"], info
+	if info["original"]:
+		return info["original"].strip(), info
+	return "", info
+
+
+def _comment_history(doc, text):
+	if not doc or not text or not hasattr(doc, "add_comment"):
+		return
+	try:
+		doc.add_comment(text=text)
+	except Exception:
+		# An audit comment must not stop an order. The normalized value is still
+		# stored and the caller can surface quality warnings separately.
+		pass
+
+
+def _record_original_phone(doc, raw, normalized, source):
+	if not raw or not normalized:
+		return
+	original = str(raw)
+	if original.strip() == normalized:
+		return
+	_comment_history(doc, f"Shopify original phone ({source}): {original}")
+
+
+def _note_warnings(run, warnings):
+	if not run:
+		return
+	for warning in warnings or []:
+		try:
+			run.note(warning)
+		except Exception:
+			pass
+
+
+def _sync_existing_phone(customer, payload, order, run=None):
+	raw = _raw_order_phone(payload, order)
+	info = phone_quality(raw)
+	if not info["valid"]:
+		return
+	current = str(customer.get("mobile_no") or "").strip()
+	if not current:
+		frappe.db.set_value(
+			"Customer", customer.name, "mobile_no", info["normalized"], update_modified=False
+		)
+		_record_original_phone(customer, raw, info["normalized"], "customer")
+		return
+	current_info = phone_quality(current)
+	if current_info["valid"] and current_info["normalized"] != info["normalized"]:
+		message = (
+			f"Customer {customer.name} phone {current_info['normalized']} differs from Shopify "
+			f"{info['normalized']}; the existing number was kept for review."
+		)
+		_note_warnings(run, [message])
+	elif current_info["valid"] and current != info["normalized"]:
+		frappe.db.set_value(
+			"Customer", customer.name, "mobile_no", info["normalized"], update_modified=False
+		)
+		_comment_history(customer, f"Shopify previous stored phone: {current}")
+		_record_original_phone(customer, raw, info["normalized"], "customer")
 
 
 # ---------------------------------------------------------------------------
 # Lookup
 # ---------------------------------------------------------------------------
-def find_customer(cfg: StoreConfig, shopify_customer_id, payload: dict | None = None):
+def find_customer(
+	cfg: StoreConfig, shopify_customer_id, payload: dict | None = None, warnings: list | None = None
+):
 	if shopify_customer_id:
 		name = frappe.db.get_value(
 			CUSTOMER_MAP_DOCTYPE,
@@ -51,49 +141,120 @@ def find_customer(cfg: StoreConfig, shopify_customer_id, payload: dict | None = 
 				return frappe.get_doc("Customer", name)
 
 	# The historical import created ~1,100 customers without a Shopify id, so a
-	# Shopify id alone is not enough: match the same person by email, then
-	# phone, then (only when there is no email/phone) an exact name.
+	# Shopify id alone is not enough: match the same person by email and
+	# normalized phone, or by exact name only when both are absent.  Ambiguous
+	# matches are reported, never merged into an arbitrary first customer.
 	if payload:
-		return _find_by_identity(cfg, shopify_customer_id, payload)
+		return _find_by_identity(cfg, shopify_customer_id, payload, warnings=warnings)
 	return None
 
 
-def _find_by_identity(cfg: StoreConfig, shopify_customer_id, payload: dict):
+def _customers_matching_email(email: str) -> set[str]:
+	names = set()
+	rows = frappe.db.sql(
+		"""
+		select name from `tabCustomer`
+		where lower(ifnull(email_id, '')) = %s
+		order by creation asc
+		""",
+		(email.lower(),),
+	)
+	names.update(row[0] for row in rows or [] if row and row[0])
+	rows = frappe.db.sql(
+		"""
+		select dl.link_name
+		from `tabContact Email` ce
+		join `tabDynamic Link` dl on dl.parent = ce.parent and dl.parenttype = 'Contact'
+		where lower(ce.email_id) = %s and dl.link_doctype = 'Customer'
+		order by dl.creation asc
+		""",
+		(email.lower(),),
+	)
+	names.update(row[0] for row in rows or [] if row and row[0])
+	return names
+
+
+def _customers_matching_phone(canonical: str) -> set[str]:
+	names = set()
+	# Compare a short suffix in SQL, then normalize every candidate in Python.
+	# Nine digits works for both 10-digit mobiles and 9-digit landlines; a
+	# 10-digit SQL suffix would drop the 9 of +92 on the shorter number.
+	last9 = canonical.lstrip("+")[-9:]
+	rows = frappe.db.sql(
+		"""
+		select name, mobile_no from `tabCustomer`
+		where right(regexp_replace(ifnull(mobile_no, ''), '[^0-9]', ''), 9) = %s
+		order by creation asc
+		""",
+		(last9,),
+	)
+	for row in rows or []:
+		if normalize_pakistan_phone(row[1]) == canonical:
+			names.add(row[0])
+	rows = frappe.db.sql(
+		"""
+		select dl.link_name, cp.phone
+		from `tabContact Phone` cp
+		join `tabDynamic Link` dl on dl.parent = cp.parent and dl.parenttype = 'Contact'
+		where right(regexp_replace(ifnull(cp.phone, ''), '[^0-9]', ''), 9) = %s
+		  and dl.link_doctype = 'Customer'
+		order by dl.creation asc
+		""",
+		(last9,),
+	)
+	for row in rows or []:
+		if normalize_pakistan_phone(row[1]) == canonical:
+			names.add(row[0])
+	return names
+
+
+def _find_by_identity(
+	cfg: StoreConfig, shopify_customer_id, payload: dict, warnings: list | None = None
+):
 	email = (payload.get("email") or "").strip().lower()
-	phone = normalize_phone(payload.get("phone") or (payload.get("default_address") or {}).get("phone"))
+	raw_phone = payload.get("phone") or (payload.get("default_address") or {}).get("phone")
+	phone = normalize_pakistan_phone(raw_phone)
+	has_phone = bool(str(raw_phone or "").strip())
 	name = " ".join(
 		part for part in ((payload.get("first_name") or "").strip(), (payload.get("last_name") or "").strip()) if part
 	).strip()
 
-	candidate = None
+	candidates: set[str] = set()
 	if email:
-		candidate = frappe.db.get_value("Customer", {"email_id": email}, "name", order_by="creation asc")
-		if not candidate:
-			candidate = _customer_from_contact_email(email)
-
-	if not candidate and phone:
-		last10 = phone[-10:]
-		rows = frappe.db.sql(
-			"""
-			select name from `tabCustomer`
-			where right(regexp_replace(ifnull(mobile_no, ''), '[^0-9]', ''), 10) = %s
-			order by creation asc
-			limit 1
-			""",
-			(last10,),
-		)
-		candidate = rows[0][0] if rows else None
-		if not candidate:
-			candidate = _customer_from_contact_phone(last10)
-
-	if not candidate and name and not email and not phone:
-		rows = frappe.get_all("Customer", filters={"customer_name": name}, pluck="name", limit=2)
+		candidates.update(_customers_matching_email(email))
+	if phone:
+		candidates.update(_customers_matching_phone(phone))
+	if not candidates and name and not email and not has_phone:
+		rows = frappe.get_all("Customer", filters={"customer_name": name}, pluck="name", limit=5)
 		if len(rows) == 1:
-			candidate = rows[0]
+			candidates.add(rows[0])
+		elif len(rows) > 1:
+			message = (
+				f"Multiple Customers have the name {name!r}; not choosing one automatically."
+			)
+			if warnings is not None:
+				warnings.append(message)
+			log_error("Shopify: duplicate customer candidates", message)
+			return None
 
-	if not candidate:
+	if len(candidates) > 1:
+		names = ", ".join(sorted(candidates))
+		message = (
+			f"Shopify customer {shopify_customer_id or '(guest)'} matches multiple existing "
+			f"Customers ({names}); they were not merged or linked automatically. Review the "
+			"customer records before posting this order."
+		)
+		if warnings is not None:
+			warnings.append(message)
+		log_error(
+			"Shopify: duplicate customer candidates",
+			f"{cfg.name} / {shopify_customer_id or '(guest)'}: {message}",
+		)
+		return None
+	if not candidates:
 		return None
 
+	candidate = next(iter(candidates))
 	_remember_customer(cfg, shopify_customer_id, candidate) if shopify_customer_id else None
 	if shopify_customer_id:
 		current = frappe.db.get_value("Customer", candidate, CUSTOMER_ID_FIELD)
@@ -102,37 +263,6 @@ def _find_by_identity(cfg: StoreConfig, shopify_customer_id, payload: dict):
 				"Customer", candidate, CUSTOMER_ID_FIELD, str(shopify_customer_id), update_modified=False
 			)
 	return frappe.get_doc("Customer", candidate)
-
-
-def _customer_from_contact_email(email: str):
-	rows = frappe.db.sql(
-		"""
-		select dl.link_name
-		from `tabContact Email` ce
-		join `tabDynamic Link` dl on dl.parent = ce.parent and dl.parenttype = 'Contact'
-		where ce.email_id = %s and dl.link_doctype = 'Customer'
-		order by dl.creation asc
-		limit 1
-		""",
-		(email,),
-	)
-	return rows[0][0] if rows else None
-
-
-def _customer_from_contact_phone(last10: str):
-	rows = frappe.db.sql(
-		"""
-		select dl.link_name
-		from `tabContact Phone` cp
-		join `tabDynamic Link` dl on dl.parent = cp.parent and dl.parenttype = 'Contact'
-		where right(regexp_replace(ifnull(cp.phone, ''), '[^0-9]', ''), 10) = %s
-		  and dl.link_doctype = 'Customer'
-		order by dl.creation asc
-		limit 1
-		""",
-		(last10,),
-	)
-	return rows[0][0] if rows else None
 
 
 def _remember_customer(cfg: StoreConfig, shopify_customer_id, customer):
@@ -191,6 +321,7 @@ def ensure_customer(cfg: StoreConfig, company_cfg, order: dict, run=None):
 		existing = find_customer(cfg, shopify_customer_id, payload=customer_payload)
 		if existing:
 			return existing
+		_note_warnings(run, order_warnings(order))
 		raise ShopifyRetryableError(
 			f"Customer {shopify_customer_id} is locked by another worker; the order will be retried."
 		)
@@ -199,10 +330,16 @@ def ensure_customer(cfg: StoreConfig, company_cfg, order: dict, run=None):
 
 
 def _ensure_customer_locked(cfg, company_cfg, order, customer_payload, shopify_customer_id, run=None):
-	existing = find_customer(cfg, shopify_customer_id, payload=customer_payload)
+	lookup_warnings: list[str] = []
+	_note_warnings(run, order_warnings(order))
+	existing = find_customer(
+		cfg, shopify_customer_id, payload=customer_payload, warnings=lookup_warnings
+	)
+	_note_warnings(run, lookup_warnings)
 
 	if existing:
 		if cfg.pull_customers:
+			_sync_existing_phone(existing, customer_payload, order, run=run)
 			update_addresses(cfg, existing, order)
 		# Consent is not frozen at contact creation: a customer can subscribe or
 		# unsubscribe long after their first order, and only a fresh payload
@@ -231,7 +368,8 @@ def _ensure_customer_locked(cfg, company_cfg, order, customer_payload, shopify_c
 def _fallback_customer_id(order):
 	email = ((order.get("customer") or {}).get("email")) or order.get("email")
 	phone = ((order.get("customer") or {}).get("phone")) or order.get("phone")
-	return f"email:{email}" if email else (f"phone:{normalize_phone(phone)}" if phone else None)
+	canonical = normalize_pakistan_phone(phone)
+	return f"email:{email}" if email else (f"phone:{canonical or str(phone).strip()}" if phone else None)
 
 
 def create_customer(cfg: StoreConfig, company_cfg, payload, order, shopify_customer_id):
@@ -242,6 +380,8 @@ def create_customer(cfg: StoreConfig, company_cfg, payload, order, shopify_custo
 		customer_name = payload.get("email") or order.get("email") or f"Shopify Customer {shopify_customer_id}"
 	customer_name = _unique_customer_name(customer_name, shopify_customer_id)
 
+	raw_phone = _raw_order_phone(payload, order, include_shipping=True)
+	stored_phone, phone_info = _stored_phone(raw_phone)
 	customer = frappe.get_doc(
 		{
 			"doctype": "Customer",
@@ -251,11 +391,12 @@ def create_customer(cfg: StoreConfig, company_cfg, payload, order, shopify_custo
 			"territory": _root_territory(),
 			CUSTOMER_ID_FIELD: str(shopify_customer_id),
 			"email_id": payload.get("email") or order.get("email"),
-			"mobile_no": normalize_phone(payload.get("phone") or order.get("phone")),
+			"mobile_no": stored_phone,
 		}
 	)
 	customer.flags.ignore_mandatory = True
 	customer.insert(ignore_permissions=True, ignore_mandatory=True)
+	_record_original_phone(customer, raw_phone, phone_info.get("normalized") or "", "customer")
 	return customer
 
 
@@ -290,37 +431,168 @@ def _root_of(doctype):
 # ---------------------------------------------------------------------------
 # Addresses
 # ---------------------------------------------------------------------------
+def _has_address_content(payload):
+	return any(
+		str(payload.get(key) or "").strip()
+		for key in ("address1", "address2", "city", "zip", "phone")
+	)
+
+
+def _address_matches_payload(address, payload):
+	"""Compatibility wrapper around the pure quality helper."""
+	return address_matches_payload(address, payload)
+
+
+def _customer_address_rows(customer_name, address_id=None):
+	"""Addresses currently linked to this customer, optional Shopify id filter."""
+	params = [customer_name]
+	id_clause = ""
+	if address_id not in (None, ""):
+		id_clause = f"and ifnull(a.`{ADDRESS_ID_FIELD}`, '') = %s"
+		params.append(str(address_id))
+	rows = frappe.db.sql(
+		f"""
+		select distinct a.name, a.creation, a.address_line1, a.address_line2, a.city,
+		       a.pincode, a.phone, a.address_type,
+		       a.`{ADDRESS_ID_FIELD}` as shopify_address_id
+		from `tabAddress` a
+		join `tabDynamic Link` dl
+		  on dl.parent = a.name and dl.parenttype = 'Address'
+		where dl.link_doctype = 'Customer' and dl.link_name = %s
+		  {id_clause}
+		order by a.creation desc
+		limit 100
+		""",
+		tuple(params),
+		as_dict=True,
+	)
+	return list(rows or [])
+
+
+def address_for_order(customer, order, address_type="Shipping"):
+	"""Return the customer-linked Address matching this order's current address.
+
+	Shopify often sends shipping addresses without an address id.  In that case
+	the match is by *pure address content plus the customer link* (never by an
+	unrelated newest address).  When an id is present it must also match.
+	Returns ``None`` when there is no safe match.
+	"""
+	shipping = order.get("shipping_address") or {}
+	billing = order.get("billing_address") or shipping
+	payload = shipping if address_type == "Shipping" else (billing or shipping)
+	if not payload:
+		return None
+	customer_name = getattr(customer, "name", None) or (customer or {}).get("name")
+	if not customer_name:
+		return None
+	address_id = payload.get("id")
+	for row in _customer_address_rows(customer_name, address_id):
+		if address_matches_payload(row, payload):
+			return row.get("name")
+	return None
+
+
+def _address_in_use(address_name):
+	"""True when a submitted/draft business document already uses this Address.
+
+	An Address is a shared snapshot: rewriting it would silently change the
+	address printed on an earlier booked Sales Order, Delivery Note or Invoice.
+	If the schema cannot be checked, fail closed and keep the old snapshot.
+	"""
+	if not address_name:
+		return False
+	for doctype in ("Sales Order", "Delivery Note", "Sales Invoice"):
+		try:
+			fields = [
+				field
+				for field in ("customer_address", "shipping_address_name")
+				if frappe.db.has_column(doctype, field)
+			]
+		except Exception:
+			fields = ["customer_address", "shipping_address_name"]
+		if not fields:
+			continue
+		where = " or ".join(f"ifnull({field}, '') = %s" for field in fields)
+		try:
+			rows = frappe.db.sql(
+				f"""
+				select name from `tab{doctype}`
+				where ifnull(docstatus, 0) < 2
+				  and ({where})
+				limit 1
+				""",
+				tuple([address_name] * len(fields)),
+			)
+		except Exception:
+			return True
+		if rows:
+			return True
+	return False
+
+
 def update_addresses(cfg: StoreConfig, customer, order: dict):
 	shipping = order.get("shipping_address") or {}
 	billing = order.get("billing_address") or shipping
 
-	if billing:
+	if billing and _has_address_content(billing):
 		upsert_address(cfg, customer, billing, "Billing", order)
-	if shipping:
+	if shipping and _has_address_content(shipping):
 		upsert_address(cfg, customer, shipping, "Shipping", order)
 
 
+def _address_raw_phone(payload, order):
+	return _raw_order_phone(payload, order, include_shipping=True)
+
+
 def upsert_address(cfg: StoreConfig, customer, address_payload, address_type, order):
-	if not address_payload:
+	if not address_payload or not _has_address_content(address_payload):
 		return None
 
 	address_id = address_payload.get("id")
+	values = _address_values(address_payload, customer, address_type, order)
+	raw_phone = _address_raw_phone(address_payload, order)
+	phone_info = phone_quality(raw_phone)
+	rows = _customer_address_rows(customer.name, address_id)
+
+	# Pure content + customer dedup works for id-less addresses too. If the
+	# current address is already stored for this customer, reuse it untouched;
+	# this never rewrites a snapshot referenced by a booked order.
+	for row in rows:
+		if address_matches_payload(row, address_payload):
+			return frappe.get_doc("Address", row.get("name"))
+
 	existing = None
 	if address_id:
-		name = frappe.db.get_value("Address", {ADDRESS_ID_FIELD: str(address_id)}, "name")
-		# Address ids are store-scoped; only reuse an address that belongs to
-		# this customer, otherwise two stores could rewrite each other's record.
-		if name and _address_linked_to(name, customer.name):
-			existing = frappe.get_doc("Address", name)
+		# Only reuse a row that belongs to this customer, is not used by a
+		# booked document, and is therefore safe to update in place. Older
+		# snapshots remain untouched.
+		for row in rows:
+			if not _address_in_use(row.get("name")):
+				existing = frappe.get_doc("Address", row.get("name"))
+				break
 
-	values = _address_values(address_payload, customer, address_type, order)
 	if existing:
+		changed = {}
 		for key, value in values.items():
 			if key in ("address_title", "address_type"):
 				continue
-			setattr(existing, key, value)
-		existing.flags.ignore_mandatory = True
-		existing.save(ignore_permissions=True)
+			if value in (None, "") or str(existing.get(key) or "") == str(value):
+				continue
+			changed[key] = value
+		if changed:
+			previous = {key: existing.get(key) for key in changed}
+			_comment_history(
+				existing,
+				f"Shopify address {address_id or '(no id)'} changed; previous: "
+				f"{json.dumps(previous, default=str)}",
+			)
+			for key, value in changed.items():
+				setattr(existing, key, value)
+			existing.flags.ignore_mandatory = True
+			existing.save(ignore_permissions=True)
+			_record_original_phone(
+				existing, raw_phone, phone_info.get("normalized") or "", f"{address_type} address"
+			)
 		return existing
 
 	address = frappe.get_doc(
@@ -333,23 +605,36 @@ def upsert_address(cfg: StoreConfig, customer, address_payload, address_type, or
 	)
 	address.flags.ignore_mandatory = True
 	address.insert(ignore_permissions=True, ignore_mandatory=True)
+	if rows:
+		retained = ", ".join(str(row.get("name")) for row in rows[:10])
+		_comment_history(
+			address,
+			f"Shopify address {address_id or '(no id)'} is a new snapshot; "
+			f"previous customer address snapshot(s) retained: {retained}",
+		)
+	_record_original_phone(
+		address, raw_phone, phone_info.get("normalized") or "", f"{address_type} address"
+	)
 	return address
 
 
 def _address_values(payload, customer, address_type, order):
 	country = _country(payload.get("country") or payload.get("country_code"))
-	phone = normalize_phone(payload.get("phone") or (order.get("customer") or {}).get("phone") or order.get("phone"))
+	raw_phone = _address_raw_phone(payload, order)
+	stored_phone, _ = _stored_phone(raw_phone)
+	line1 = str(payload.get("address1") or payload.get("address2") or "").strip()
+	line2 = str(payload.get("address2") or "").strip() if str(payload.get("address1") or "").strip() else ""
 	return {
 		"address_title": customer.customer_name or customer.name,
 		"address_type": address_type,
-		"address_line1": payload.get("address1") or payload.get("address2") or "Address",
-		"address_line2": payload.get("address2"),
-		"city": payload.get("city") or "Unknown",
+		"address_line1": line1,
+		"address_line2": line2,
+		"city": str(payload.get("city") or "").strip(),
 		"state": payload.get("province") or payload.get("province_code"),
 		"pincode": payload.get("zip"),
 		"country": country,
 		"email_id": (order.get("customer") or {}).get("email") or order.get("email"),
-		"phone": phone,
+		"phone": stored_phone,
 		"is_shipping_address": 1 if address_type == "Shipping" else 0,
 		"is_primary_address": 1 if address_type == "Billing" else 0,
 	}
@@ -396,7 +681,9 @@ def _country(value):
 # ---------------------------------------------------------------------------
 def ensure_contact(cfg: StoreConfig, customer, payload: dict):
 	email = (payload.get("email") or "").strip()
-	phone = normalize_phone(payload.get("phone"))
+	raw_phone = payload.get("phone")
+	stored_phone, phone_info = _stored_phone(raw_phone)
+	phone = stored_phone
 	if not email and not phone:
 		return None
 
@@ -419,6 +706,7 @@ def ensure_contact(cfg: StoreConfig, customer, payload: dict):
 		contact.append("phone_nos", {"phone": phone, "is_primary_phone": 1})
 	contact.flags.ignore_mandatory = True
 	contact.insert(ignore_permissions=True, ignore_mandatory=True)
+	_record_original_phone(contact, raw_phone, phone_info.get("normalized") or "", "contact")
 	return contact
 
 

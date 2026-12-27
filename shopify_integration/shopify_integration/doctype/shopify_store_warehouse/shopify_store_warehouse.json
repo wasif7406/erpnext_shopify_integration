@@ -7,7 +7,8 @@
  "field_order": [
   "company",
   "shopify_location_id",
-  "warehouse"
+  "warehouse",
+  "safety_stock"
  ],
  "fields": [
   {
@@ -36,12 +37,21 @@
    "label": "ERPNext Warehouse",
    "options": "Warehouse",
    "reqd": 1
+  },
+  {
+   "columns": 1,
+   "default": "0",
+   "description": "Units kept unpublished as safety stock: available = actual - reserved - safety stock, never negative.",
+   "fieldname": "safety_stock",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Safety Stock"
   }
  ],
  "index_web_pages_for_search": 0,
  "istable": 1,
  "links": [],
- "modified": "2026-11-04 10:00:00.000000",
+ "modified": "2026-12-28 01:10:00.000000",
  "modified_by": "Administrator",
  "module": "Shopify Integration",
  "name": "Shopify Store Warehouse",

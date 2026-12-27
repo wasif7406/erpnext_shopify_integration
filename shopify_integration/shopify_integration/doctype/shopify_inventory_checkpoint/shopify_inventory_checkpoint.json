@@ -1,0 +1,259 @@
+{
+ "actions": [],
+ "allow_rename": 0,
+ "autoname": "field:checkpoint_key",
+ "creation": "2026-12-28 00:55:00.000000",
+ "description": "Per store, item map and Shopify location inventory checkpoint. Written only by the inventory sync worker; each location succeeds or fails independently.",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "checkpoint_key",
+  "store",
+  "company",
+  "item_code",
+  "item_map",
+  "column_break_1",
+  "variant_id",
+  "inventory_item_id",
+  "location_id",
+  "warehouse",
+  "safety_stock",
+  "section_state",
+  "status",
+  "column_break_2",
+  "last_attempt_on",
+  "last_success_on",
+  "failure_count",
+  "next_retry_on",
+  "section_quantities",
+  "last_erp_quantity",
+  "last_pushed_quantity",
+  "last_bin_on",
+  "section_details",
+  "last_note",
+  "last_error",
+  "config_signature"
+ ],
+ "fields": [
+  {
+   "fieldname": "checkpoint_key",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Checkpoint Key",
+   "read_only": 1,
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "store",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Shopify Store",
+   "options": "Shopify Store",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "in_standard_filter": 1,
+   "label": "Company",
+   "options": "Company",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "item_code",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "ERPNext Item",
+   "options": "Item",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "item_map",
+   "fieldtype": "Link",
+   "label": "Shopify Item Map",
+   "options": "Shopify Item Map",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "variant_id",
+   "fieldtype": "Data",
+   "label": "Shopify Variant ID",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "inventory_item_id",
+   "fieldtype": "Data",
+   "label": "Shopify Inventory Item ID",
+   "read_only": 1
+  },
+  {
+   "fieldname": "location_id",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Shopify Location ID",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "warehouse",
+   "fieldtype": "Link",
+   "label": "ERPNext Warehouse",
+   "options": "Warehouse",
+   "read_only": 1
+  },
+  {
+   "fieldname": "safety_stock",
+   "fieldtype": "Float",
+   "default": "0",
+   "label": "Safety Stock",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_state",
+   "fieldtype": "Section Break",
+   "label": "Synchronization State"
+  },
+  {
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Status",
+   "options": "Success\nFailed\nUnmapped\nBlocked",
+   "read_only": 1,
+   "reqd": 1,
+   "default": "Unmapped"
+  },
+  {
+   "fieldname": "column_break_2",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "last_attempt_on",
+   "fieldtype": "Datetime",
+   "label": "Last Attempt On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_success_on",
+   "fieldtype": "Datetime",
+   "label": "Last Success On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "failure_count",
+   "fieldtype": "Int",
+   "default": "0",
+   "label": "Consecutive Failures",
+   "read_only": 1
+  },
+  {
+   "fieldname": "next_retry_on",
+   "fieldtype": "Datetime",
+   "label": "Next Retry On",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "section_quantities",
+   "fieldtype": "Section Break",
+   "label": "Quantities"
+  },
+  {
+   "fieldname": "last_erp_quantity",
+   "fieldtype": "Int",
+   "label": "Last ERPNext Available",
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_pushed_quantity",
+   "fieldtype": "Int",
+   "label": "Last Successfully Published",
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_bin_on",
+   "fieldtype": "Datetime",
+   "label": "Last Bin Update",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_details",
+   "fieldtype": "Section Break",
+   "label": "Details",
+   "collapsible": 1
+  },
+  {
+   "fieldname": "last_note",
+   "fieldtype": "Small Text",
+   "label": "Note",
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_error",
+   "fieldtype": "Long Text",
+   "label": "Last Error",
+   "read_only": 1
+  },
+  {
+   "fieldname": "config_signature",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Configuration Signature",
+   "read_only": 1
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-28 00:55:00.000000",
+ "modified_by": "Administrator",
+ "module": "Shopify Integration",
+ "name": "Shopify Inventory Checkpoint",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Stock Manager"
+  }
+ ],
+ "quick_entry": 0,
+ "search_fields": "item_code,location_id,variant_id,inventory_item_id",
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 0
+}
