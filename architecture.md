@@ -1,5 +1,7 @@
 # Shopify Integration — Multi-Company / Multi-Store Architecture
 
+**Lifecycle update (2026-12-28.2).** `commercial_hash` excludes payment and shipping progress; `payment_hash` tracks status, gateway names and outstanding amount separately. All payments still undergo transaction assessment. An unchanged order skips line remapping, not verification. Legacy baselines upgrade only on an exact legacy match; a changed protected legacy order needs review. Approved quantity reductions are normalized again on an exact replay. Paid COD requires original full COD and tracked delivery. Its verified COD principal remains available to PostEx settlement, not another booking. Payment stage reflects the most recent verification, not a live wallet balance.
+
 Status: v0.1.0 implementation. The app lives in `shopify_integration/`; see
 `README.md` for install, configuration, operation and migration.
 

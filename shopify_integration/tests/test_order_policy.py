@@ -32,11 +32,11 @@ def test_identity_and_source_time():
 def test_commercial_identity():
 	order = {'line_items':[{'id':123,'price':'100','quantity':1}], 'current_total_price':'100'}
 	assert rules.commercial_hash(order) == rules.commercial_hash(dict(order, note='x',fulfillment_status='success'))
-	for change in ({'phone':'123'},{'current_total_price':'0'},{'shipping_lines':[{'price':1}]}, {'financial_status':'paid'}):
+	for change in ({'phone':'123'},{'current_total_price':'0'},{'shipping_lines':[{'price':1}]}):
 		assert rules.commercial_hash(order) != rules.commercial_hash(dict(order, **change))
 
 
-@pytest.mark.parametrize('payment,amount,allowed', [('COD',100,True),('Prepaid',0,True),('Partial',35,True),
+@pytest.mark.parametrize('payment,amount,allowed', [('Collected COD',0,False),('COD',100,True),('Prepaid',0,True),('Partial',35,True),
 	('Partial',100,False),('Partial',0,False),('COD',0,False),('Unknown',0,False),('Free',0,False)])
 def test_booking_rechecks_collection(payment, amount, allowed):
 	with isolated_order_environment() as env:

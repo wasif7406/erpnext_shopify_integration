@@ -111,6 +111,63 @@ def test_captured_prepaid_order_has_nothing_to_collect():
 	assert result["issues"] == []
 
 
+def test_captured_cod_order_is_collected_cod_with_no_remaining_collection():
+	row = order(
+		financial_status="paid",
+		total_outstanding="0",
+		transactions=[tx(gateway="Cash on Delivery (COD)")],
+	)
+	result = assess(row, so())
+	assert result == {
+		"payment_type": "Collected COD",
+		"cod_amount": 0.0,
+		"shopify_total": 1000.0,
+		"erp_total": 1000.0,
+		"currency": "PKR",
+		"issues": [],
+	}
+
+
+def test_collected_cod_marker_from_transaction_is_not_prepaid():
+	row = order(
+		financial_status="paid",
+		payment_gateway_names=[],
+		total_outstanding="0",
+		transactions=[tx(gateway="cash_on_delivery")],
+	)
+	result = assess(row, so())
+	assert result["payment_type"] == "Collected COD"
+	assert result["cod_amount"] == 0.0
+	assert result["issues"] == []
+
+
+def test_collected_cod_fails_closed_when_a_pending_cod_collection_exists():
+	row = order(
+		financial_status="paid",
+		total_outstanding="0",
+		transactions=[
+			tx(status="success", gateway="Cash on Delivery (COD)", tid="s1"),
+			tx(status="pending", gateway="Cash on Delivery (COD)", tid="p1"),
+		],
+	)
+	result = assess(row, so())
+	assert result["payment_type"] == "Unknown"
+	assert result["cod_amount"] == 0.0
+	assert any("double collection" in issue for issue in result["issues"])
+
+
+def test_collected_cod_requires_a_full_capture_with_no_outstanding():
+	row = order(
+		financial_status="paid",
+		total_outstanding="0",
+		transactions=[tx(amount="500", gateway="Cash on Delivery (COD)")],
+	)
+	result = assess(row, so())
+	assert result["payment_type"] == "Unknown"
+	assert result["cod_amount"] == 0.0
+	assert any("less than order total" in issue for issue in result["issues"])
+
+
 def test_partial_payment_with_cod_confirmation_collects_only_balance():
 	row = order(
 		financial_status="partially_paid",

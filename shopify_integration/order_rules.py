@@ -72,13 +72,108 @@ def edited_quantities(order):
 	return dict(order, line_items=lines)
 
 
+_COMMERCIAL_LINE_FIELDS = (
+	'id', 'variant_id', 'product_id', 'sku', 'quantity', 'price', 'price_set',
+	'total_discount', 'total_discount_set', 'discount_allocations', 'tax_lines',
+	'taxable', 'requires_shipping',
+)
+
+
+def _taxes(lines):
+	return [{
+		key: line.get(key) for key in (
+			'title', 'rate', 'price', 'price_set', 'amount', 'amount_set', 'included', 'channel_liable',
+		)
+	} for line in lines or []]
+
+
+def _commercial_lines(order):
+	lines = []
+	for line in order.get('line_items') or []:
+		item = {key: line.get(key) for key in _COMMERCIAL_LINE_FIELDS}
+		# Shopify's current_quantity is the ordered quantity net of removed
+		# units (not a fulfilment counter). Older/minimal payloads omit it.
+		current = line.get('current_quantity')
+		item['current_quantity'] = current if current is not None else line.get('quantity')
+		item['tax_lines'] = _taxes(line.get('tax_lines'))
+		lines.append(item)
+	return lines
+
+
+def _commercial_shipping(lines):
+	# Carrier, delivery and fulfilment state belong to shipment tracking, not
+	# to the agreed price of delivery.
+	return [{
+		key: line.get(key) for key in (
+			'id', 'title', 'code', 'price', 'discounted_price', 'original_price',
+			'discount_allocations', 'tax_lines', 'taxes',
+		)
+	} | {'tax_lines': _taxes(line.get('tax_lines'))}
+		for line in lines or []]
+
+
+def _commercial_discounts(values):
+	return list(values or [])
+
+
+def _commercial_total(order):
+	# Keep the existing convention: Shopify's current total takes precedence;
+	# opening orders without it use total_price.
+	return order.get('current_total_price') or order.get('total_price')
+
+
 def commercial_hash(order):
-	# Fulfilment status, item counters and timestamps are not commercial edits.
+	"""Hash commercial terms, ignoring payment and shipment lifecycle changes.
+
+	Ordered and current quantities (Shopify's current_quantity removes edited
+	units, while fulfillable/fulfilled counters are shipment state) are the
+	commercial quantities. Payment status, outstanding balance and gateways
+	are tracked separately by ``payment_hash`` so a collected COD order does
+	not become a commercial edit simply because the courier was paid.
+	"""
+	return digest({
+		'line_items': _commercial_lines(order),
+		'shipping_address': address_hash(order),
+		'shipping_lines': _commercial_shipping(order.get('shipping_lines')),
+		'tax_lines': _taxes(order.get('tax_lines')),
+		'discount_codes': _commercial_discounts(order.get('discount_codes')),
+		'discount_applications': _commercial_discounts(order.get('discount_applications')),
+		'total': _commercial_total(order),
+		'subtotal': order.get('subtotal_price'),
+		'discount_total': order.get('total_discounts'),
+		'tax_total': order.get('total_tax'),
+		'currency': order.get('currency'),
+	})
+
+
+def legacy_commercial_hash(order):
+	"""The pre-lifecycle commercial hash, retained only to migrate saved values."""
 	lines = [[line.get(k) for k in ('id','variant_id','sku','quantity','current_quantity','price','discount_allocations','tax_lines')]
 		for line in order.get('line_items') or []]
 	return digest([lines, address_hash(order), order.get('shipping_lines'), order.get('tax_lines'),
 		order.get('current_total_price') or order.get('total_price'), order.get('currency'),
 		order.get('total_outstanding'), order.get('payment_gateway_names'), order.get('financial_status')])
+
+
+def _payment_amount(value):
+	if value in (None, ''):
+		return ''
+	try:
+		return str(Decimal(str(value)).normalize())
+	except Exception:
+		return str(value)
+
+
+def payment_hash(order):
+	"""Hash payment classification inputs separately from commercial terms."""
+	gateways = order.get('payment_gateway_names') or []
+	if not isinstance(gateways, (list, tuple)):
+		gateways = [gateways]
+	return digest([
+		str(order.get('financial_status') or '').strip().lower(),
+		_payment_amount(order.get('total_outstanding')),
+		sorted({str(name).strip().lower() for name in gateways if str(name).strip()}),
+	])
 
 
 def erp_hash(so):
@@ -111,4 +206,4 @@ def owner(policy, payment, so):
 		return policy
 	if policy not in (None, '', 'Automatic'):
 		return 'Manual'
-	return {'COD':'Courier','Partial':'Courier','Prepaid':'Shopify'}.get(payment,'Manual')
+	return {'COD':'Courier','Collected COD':'Courier','Partial':'Courier','Prepaid':'Shopify'}.get(payment,'Manual')

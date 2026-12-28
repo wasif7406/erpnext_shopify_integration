@@ -2,6 +2,10 @@
 
 Multi-company, multi-store Shopify connector for ERPNext.
 
+### Payment lifecycle (2026-12-28.2)
+
+Migrate the site before restarting workers. Shopify Order Sync Record displays first verified terms, original collection, Shopify financial status and the payment stage at last verification. Refresh from Shopify to recheck after courier updates. COD collected is not an online prepayment or a bank receipt. COD settled requires a PostEx settlement date and payout reference. A tracked delivery with verified COD capture preserves the courier amount for settlement but cannot be booked again. Unconfirmed delivery, mixed capture sources, changed protected collection terms and paid COD without a verified baseline require review. No historical payments are posted or inferred by migration.
+
 It is a drop-in replacement for the Shopify half of
 [`ecommerce_integrations`](https://github.com/frappe/ecommerce_integrations):
 same fieldnames on Sales Order / Sales Invoice / Delivery Note / Customer /

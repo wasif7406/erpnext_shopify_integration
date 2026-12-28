@@ -19,7 +19,7 @@ CENT = Decimal("0.01")
 ZERO = Decimal("0.00")
 QTY_EPSILON = Decimal("0.000001")
 
-PAYMENT_TYPES = ("COD", "Prepaid", "Partial", "Free", "Unknown")
+PAYMENT_TYPES = ("COD", "Collected COD", "Prepaid", "Partial", "Free", "Unknown")
 SUPPORTED_STATUSES = {
 	"pending",
 	"authorized",
@@ -39,8 +39,8 @@ IGNORED_KINDS = {"change", "payout", "adjustment"}
 def assess(order, so) -> dict:
 	"""Return the payment classification and every blocking financial issue.
 
-	Keys: ``payment_type`` (COD/Prepaid/Partial/Free/Unknown), ``cod_amount``
-	(amount to collect at delivery), ``shopify_total``, ``erp_total``,
+	Keys: ``payment_type`` (COD/Collected COD/Prepaid/Partial/Free/Unknown),
+	``cod_amount`` (remaining amount to collect at delivery), ``shopify_total``, ``erp_total``,
 	``currency`` and ``issues`` (empty when submission can proceed).
 	"""
 	order = order if isinstance(order, dict) else {}
@@ -1168,8 +1168,10 @@ def _classify(*, order, status, total, outstanding, payment, issues):
 				return "Unknown", ZERO, True
 			return "Partial", ZERO, False
 
-		# Nothing outstanding: this is a prepaid order.  A captured amount short
-		# of the total cannot be explained by an outstanding balance.
+		# Nothing outstanding. A captured amount short of the total cannot be
+		# explained by an outstanding balance. A full capture through a COD
+		# gateway records money already collected, not an online prepayment;
+		# the courier must collect nothing further.
 		if captured + TOLERANCE < total:
 			_add(
 				issues,
@@ -1179,6 +1181,14 @@ def _classify(*, order, status, total, outstanding, payment, issues):
 			ambiguous = True
 		if ambiguous:
 			return "Unknown", ZERO, True
+		if cod_marker:
+			for tx in payment['order_txs']:
+				if (str(tx.get('kind')).lower() in ('sale', 'capture')
+						and str(tx.get('status')).lower() == 'success'
+						and not _is_cod(_payment_texts({}, [tx], []))):
+					_add(issues, 'Paid COD includes a non-COD or unidentified capture. Verify collection manually.')
+					return 'Unknown', ZERO, True
+			return "Collected COD", ZERO, False
 		return "Prepaid", ZERO, False
 
 	# No captured payment.

@@ -230,7 +230,7 @@ def _locked_import(cfg, order, run, force, decision=None):
 				frappe.db.commit()
 			if is_cancelled(order):
 				result = _cancellation(cfg, record, so, order, run, decision)
-			elif record.decision_hash and record.decision_hash == rules.commercial_hash(order):
+			elif record.decision_hash and record.decision_hash in (rules.commercial_hash(order), rules.legacy_commercial_hash(order)):
 				rebaseline = False
 				if so and so.docstatus == 1:
 					# A manager may have aligned ERPNext by hand (for example after
@@ -258,6 +258,15 @@ def _locked_import(cfg, order, run, force, decision=None):
 					raise ReviewRequired('Shopify refund recorded. Reconcile manually in Shopify Refund Record; no automatic posting.')
 				if decision and decision['action'] == 'Apply latest edit':
 					order = rules.edited_quantities(order)
+				elif so and record.accepted_hash and any(
+					line.get('current_quantity', line.get('quantity')) != line.get('quantity')
+					for line in order.get('line_items') or []
+				):
+					# Replay only the exact normalized revision a manager approved.
+					edited = rules.edited_quantities(order)
+					if record.accepted_hash not in (rules.commercial_hash(edited), rules.legacy_commercial_hash(edited)):
+						raise ReviewRequired('Shopify quantities changed. Review before applying the latest edit.')
+					order = edited
 				# REST order responses normally omit transactions, including pending COD.
 				if 'transactions' not in order or order.get('financial_status') != 'pending':
 					data = ShopifyClient(cfg, budget=_budget(run)).get(f'orders/{order_id}/transactions.json')
@@ -383,7 +392,8 @@ def _create_sales_order(cfg: StoreConfig, order: dict, run=None, record=None):
 	if run:
 		run.bump("orders_created")
 
-	_after_import(cfg, so, order, run=run)
+	if not record.get('cod_collected'):
+		_after_import(cfg, so, order, run=run)
 	return so, "created"
 
 
@@ -441,13 +451,30 @@ def refresh_existing(cfg: StoreConfig, so, order, run=None, record=None, decisio
 	if record:
 		policy.verify(cfg, record, so, order)
 		frappe.db.commit()
-		if not policy.downstream_allowed(cfg, so):
+		if record.get('cod_collected') or not policy.downstream_allowed(cfg, so):
 			return
 	_sync_cancelled_fulfilments(cfg, so, order, run=run)
 	_after_import(cfg, so, order, run=run)
 
 
+def _matches_legacy_terms(record, order):
+	if not record.accepted_hash:
+		return False
+	if record.accepted_hash == rules.legacy_commercial_hash(order):
+		return True
+	# Older fingerprints included the balance. Recover only a provable
+	# pending → paid COD transition, never guess the old commercial terms.
+	if record.get('payment_type') == 'COD' and order.get('financial_status') == 'paid':
+		for balance in (order.get('current_total_price'), order.get('total_price'), None):
+			prior = dict(order, financial_status='pending', total_outstanding=balance)
+			if record.accepted_hash == rules.legacy_commercial_hash(prior):
+				return True
+	return False
+
+
 def _sync_order_changes(cfg, so, order, run=None, record=None, decision=None):
+	if _matches_legacy_terms(record, order):
+		record.accepted_hash = rules.commercial_hash(order)
 	if rules.protected(so):
 		if not record.accepted_hash or record.accepted_hash != rules.commercial_hash(order) or record.erp_hash != rules.erp_hash(so):
 			raise ReviewRequired('Booked, dispatched or billed order changed or has no baseline. Keep ERP order or cancel booking and reopen before applying an edit.')
@@ -457,6 +484,9 @@ def _sync_order_changes(cfg, so, order, run=None, record=None, decision=None):
 		raise ReviewRequired('ERPNext order changed locally. Review before applying Shopify edits.')
 	if record.address_hash and record.address_hash != rules.address_hash(order) and not manual:
 		raise ReviewRequired('Shipping address or phone changed. Review before applying the latest edit.')
+	if not manual and record.accepted_hash == rules.commercial_hash(order):
+		# No remapping, tax recalculation or SO save for a lifecycle-only update.
+		return
 	company_cfg = cfg.company_config(so.company)
 	items = ensure_items(cfg, order, budget=_budget(run), run=run)
 	cost_center = cost_center_for(cfg, company_cfg)

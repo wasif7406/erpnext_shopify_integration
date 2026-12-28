@@ -1,7 +1,7 @@
 {
  "doctype": "DocType",
  "creation": "2026-12-28 01:00:00.000000",
- "modified": "2026-12-28 01:00:00.000000",
+ "modified": "2026-12-28 07:46:25.000000",
  "modified_by": "Administrator",
  "owner": "Administrator",
  "module": "Shopify Integration",
@@ -33,6 +33,14 @@
   "shopify_total",
   "erp_total",
   "cod_amount",
+  "payment_section",
+  "original_payment_type",
+  "original_cod_amount",
+  "original_gateways",
+  "financial_status",
+  "payment_stage",
+  "cod_collected",
+  "payment_hash",
   "history_section",
   "source_updated",
   "last_verified",
@@ -177,6 +185,56 @@
    "fieldtype": "Currency",
    "read_only": 1,
    "options": "currency"
+  },
+  {
+   "fieldname": "payment_section",
+   "label": "Payment lifecycle at last verification",
+   "fieldtype": "Section Break",
+   "read_only": 1
+  },
+  {
+   "fieldname": "original_payment_type",
+   "label": "First verified terms",
+   "fieldtype": "Data",
+   "read_only": 1
+  },
+  {
+   "fieldname": "original_cod_amount",
+   "label": "First verified collection",
+   "fieldtype": "Currency",
+   "read_only": 1,
+   "options": "currency"
+  },
+  {
+   "fieldname": "original_gateways",
+   "label": "First observed payment methods",
+   "fieldtype": "Small Text",
+   "read_only": 1
+  },
+  {
+   "fieldname": "financial_status",
+   "label": "Shopify financial status",
+   "fieldtype": "Data",
+   "read_only": 1
+  },
+  {
+   "fieldname": "payment_stage",
+   "label": "Payment stage",
+   "fieldtype": "Data",
+   "read_only": 1
+  },
+  {
+   "fieldname": "cod_collected",
+   "label": "Shopify confirmed paid COD",
+   "fieldtype": "Check",
+   "read_only": 1
+  },
+  {
+   "fieldname": "payment_hash",
+   "label": "Payment fingerprint",
+   "fieldtype": "Data",
+   "read_only": 1,
+   "hidden": 1
   },
   {
    "fieldname": "history_section",
