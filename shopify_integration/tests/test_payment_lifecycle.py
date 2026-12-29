@@ -32,31 +32,32 @@ def test_legacy_paid_transition_requires_exact_prior_terms():
 		assert record.accepted_hash == rules.commercial_hash(paid) and not so.saved
 
 
-def test_cod_paid_preserves_settlement_principal_and_does_not_edit():
+@pytest.mark.parametrize('status', ['paid', 'pending', 'partially_paid', 'voided', None])
+@pytest.mark.parametrize('shipment', [None, 'Booked', 'Delivered', 'Returned'])
+def test_shopify_does_not_track_postex_receipts(status, shipment):
 	so, record, paid = sample()
+	so.values.update(custom_postex_status=shipment, custom_postex_payout_entry='PE' if shipment=='Returned' else None)
+	paid.update(financial_status=status, total_outstanding='unreliable')
+	paid.pop('transactions')
 	with isolated_order_environment() as env:
+		assert not env.order.is_cancelled(paid)
 		env.order._sync_order_changes(None, so, paid, record=record)
-		assert not so.saved
-		values = assess(paid, so.values)
-		assert not values['issues'] and values['payment_type'] == 'Collected COD'
-		for stage in ('COD collected', 'COD settled', 'COD settled'):
-			result = env.policy.payment_lifecycle(record, so, paid, values)
-			assert result['payment_type'] == 'COD' and result['cod_amount'] == 1000
-			assert record.original_cod_amount == 1000 and record.cod_collected
-			assert record.payment_stage == stage
-			so.values.update(custom_postex_settled_on='2026-12-28', custom_postex_payout_entry='PE-1')
-		with pytest.raises(env.policy.ReviewRequired):
-			env.policy.payment_lifecycle(record, so, order(), assess(order(),so.values))
+		values = assess(paid, so.values, courier_only=True)
+		assert not values['issues'] and values['payment_type']=='COD' and values['cod_amount']==1000
+		env.policy.courier_baseline(record, so, paid, values)
+		assert not so.saved and not record.payment_stage and not record.financial_status
+		assert not record.cod_collected and record.original_cod_amount==1000
 
 
-@pytest.mark.parametrize('change', ['untracked', 'in transit', 'split', 'no baseline', 'commercial edit'])
-def test_paid_cod_requires_verified_delivery_and_unchanged_terms(change):
+@pytest.mark.parametrize('methods', [[], ['stripe'], ['COD', 'stripe'], ['manual + COD'], ['not COD']])
+def test_other_methods_require_review(methods):
+	so, _, paid = sample()
+	paid['payment_gateway_names'] = methods
+	assert assess(paid, so.values, courier_only=True)['issues']
+
+
+def test_collection_cannot_change_after_booking():
 	so, record, paid = sample()
-	if change == 'untracked': so.values.pop('custom_postex_tracking_number')
-	if change == 'in transit': so.values['custom_postex_status']='Booked'
-	if change == 'split': record.payment_type='Partial'
-	if change == 'no baseline': record.accepted_hash=''
-	if change == 'commercial edit': paid['line_items'][0]['quantity']=2
+	record.cod_amount=900
 	with isolated_order_environment() as env, pytest.raises(env.policy.ReviewRequired):
-		env.order._sync_order_changes(None, so, paid, record=record)
-		env.policy.payment_lifecycle(record, so, paid, assess(paid,so.values))
+		env.policy.courier_baseline(record, so, paid, assess(paid, so.values, courier_only=True))

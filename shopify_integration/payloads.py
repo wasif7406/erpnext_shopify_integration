@@ -163,7 +163,7 @@ def is_paid(order) -> bool:
 
 
 def is_cancelled(order) -> bool:
-	return bool(order.get("cancelled_at")) or (order.get("financial_status") or "").lower() == "voided"
+	return bool(order.get("cancelled_at"))
 
 
 # ---------------------------------------------------------------------------

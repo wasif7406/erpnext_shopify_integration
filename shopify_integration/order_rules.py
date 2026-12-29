@@ -43,10 +43,10 @@ def revision(order):
 
 def source_hash(order):
 	return digest({k: order.get(k) for k in (
-		'id', 'name', 'cancelled_at', 'financial_status', 'fulfillment_status', 'note',
+		'id', 'name', 'cancelled_at', 'fulfillment_status', 'note',
 		'line_items', 'shipping_lines', 'tax_lines', 'discount_codes', 'discount_applications',
-		'current_total_price', 'total_price', 'currency', 'total_outstanding', 'payment_gateway_names',
-		'shipping_address', 'phone', 'fulfillments', 'refunds', 'tags', 'customer', 'transactions',
+		'current_total_price', 'total_price', 'currency', 'payment_gateway_names',
+		'shipping_address', 'phone', 'fulfillments', 'refunds', 'tags', 'customer',
 	)})
 
 
@@ -197,6 +197,8 @@ def protected(so):
 
 
 def owner(policy, payment, so):
+	if payment == 'COD' and policy == 'Shopify':
+		return 'Manual'  # never let Shopify post a COD receipt
 	if policy == 'Manual':
 		return 'Manual'
 	if (so.get('custom_postex_account') or so.get('custom_postex_tracking_number') or

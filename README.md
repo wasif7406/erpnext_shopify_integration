@@ -2,9 +2,9 @@
 
 Multi-company, multi-store Shopify connector for ERPNext.
 
-### Payment lifecycle (2026-12-28.2)
+### COD collection (2026-12-29.1)
 
-Migrate the site before restarting workers. Shopify Order Sync Record displays first verified terms, original collection, Shopify financial status and the payment stage at last verification. Refresh from Shopify to recheck after courier updates. COD collected is not an online prepayment or a bank receipt. COD settled requires a PostEx settlement date and payout reference. A tracked delivery with verified COD capture preserves the courier amount for settlement but cannot be booked again. Unconfirmed delivery, mixed capture sources, changed protected collection terms and paid COD without a verified baseline require review. No historical payments are posted or inferred by migration.
+PostEx alone supplies payment evidence. Shopify provides the order total and method, not the receipt, balance or settlement. Only explicit COD is enabled. Mixed, missing and prepaid methods require review. Migrate both apps together before restarting workers. Legacy payment fields are hidden; no historical receipts are posted.
 
 It is a drop-in replacement for the Shopify half of
 [`ecommerce_integrations`](https://github.com/frappe/ecommerce_integrations):
@@ -224,10 +224,7 @@ Enable ERPNext → Shopify          [ ]   # push master
 ```
 
 **Order Processing** (Automatic / Courier / Shopify / Manual, default
-Automatic) decides who owns the order after import: Automatic gives PostEx COD
-and partial orders to the courier workflow and prepaid orders to Shopify
-processing; Courier hands everything to the courier workflow; Shopify keeps
-this connector in charge; Manual holds every order for review.
+Automatic) assigns COD to PostEx under Automatic or Courier. Manual and Shopify-only policies do not authorize automatic COD processing.
 
 Turning a master switch on does **not** automatically turn sub-features on
 except the pull defaults above; invoice / delivery-note are always opt-in.
@@ -342,9 +339,7 @@ outcome), and the record stays open until someone decides.
 ### 4.1.2 Order review, booking amounts and refunds
 
 Every order gets a **Shopify Order Sync Record**: the permanent audit trail of
-what Shopify said, what ERPNext holds, the payment classification
-(COD / Prepaid / Partial / Free, with verified amounts from Shopify
-transactions) and who owns processing. From that record a manager can:
+commercial terms and processing ownership. From that record a manager can:
 
 * **Keep ERP order** — hold this Shopify revision as-is, no automatic changes;
 * **Apply latest edit** — re-import quantities/taxes after checking the order
@@ -352,14 +347,7 @@ transactions) and who owns processing. From that record a manager can:
 * **Cancel Sales Order** — cancel an unmoved ERPNext order after Shopify
   cancelled, without touching a courier booking.
 
-The **collection amount** PostEx books is decided here, not by the raw order
-total: `order_policy.booking_amount` requires a verified record and returns
-the amount that matches the payment type — the full total for COD, `0` for
-prepaid, the outstanding part for partial payments. If the Shopify app is
-missing, changed or on hold, PostEx's bridge **refuses to book** instead of
-guessing. Partial and prepaid courier settlements are held for manual
-reconciliation, so a Shopify-collected share is never counted again as
-courier cash.
+PostEx books the verified positive COD total only. Unsupported methods, changed terms and moved orders are held, not guessed.
 
 **Refunds are manual.** Every Shopify refund is recorded on a
 `Shopify Refund Record` with its verified transactions and amounts; the

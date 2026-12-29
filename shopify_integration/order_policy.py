@@ -61,52 +61,33 @@ def link(record, so):
 	record.tracking_number = so.get('custom_postex_tracking_number')
 
 
-def payment_lifecycle(record, so, order, values):
-	"""Preserve verified collection terms independently of Shopify's receipt flag."""
-	kind = values['payment_type']
-	previous = record.get('payment_type') if record.get('accepted_hash') else None
-	tracked = so.get('custom_postex_tracking_number')
-	delivered = tracked and so.get('custom_postex_status') == 'Delivered'
-	collected = kind == 'Collected COD'
-	if collected:
-		if previous not in (None, 'COD', 'Collected COD') or not delivered:
-			raise ReviewRequired('Shopify reports paid COD. Confirm courier delivery and original collection before processing.')
-		if previous != 'COD' or Decimal(str(record.cod_amount)) != Decimal(str(values['erp_total'])):
-			raise ReviewRequired('Paid COD has no verified full-COD baseline. Reconcile courier evidence manually.')
-		# Preserve the original courier receivable for PostEx settlement checks.
-		values = dict(values, payment_type='COD', cod_amount=record.cod_amount)
-	elif record.get('cod_collected'):
-		raise ReviewRequired('Previously collected COD changed. Reconcile payment history manually.')
-	if previous and rules.protected(so) and (values['payment_type'] != previous or
-			Decimal(str(record.cod_amount)) != Decimal(str(values['cod_amount']))):
-		raise ReviewRequired('Payment terms changed after booking. Verify the courier amount before proceeding.')
-	if previous == 'COD' and kind == 'Prepaid':
-		raise ReviewRequired('COD changed to an online payment. Confirm payment origin manually.')
+def courier_baseline(record, so, order, values):
+	"""Store collection instructions, never a copy of courier payment state."""
+	if record.get('accepted_hash') and record.get('payment_type') not in (None, '', 'COD'):
+		raise ReviewRequired('Existing non-COD terms require manual reconciliation.')
+	if record.get('accepted_hash') and rules.protected(so) and (
+			Decimal(str(record.get('cod_amount') or 0)) != Decimal(str(values['cod_amount']))):
+		raise ReviewRequired('Collection amount changed after booking. Verify the PostEx amount.')
 	if not record.get('original_payment_type'):
-		record.original_payment_type = previous or values['payment_type']
-		record.original_cod_amount = record.cod_amount if previous else values['cod_amount']
-		record.original_gateways = ', '.join(order.get('payment_gateway_names') or []) or 'Not supplied'
-	record.financial_status = order.get('financial_status')
-	record.payment_hash = rules.payment_hash(order)
-	record.cod_collected = int(collected)
-	record.payment_stage = {'Partial':'Partial advance', 'Free':'No collection', 'Prepaid':'Prepaid'}.get(kind, 'COD pending')
-	if values['payment_type'] == 'COD' and delivered:
-		record.payment_stage = 'COD collected'
-		if so.get('custom_postex_settled_on') and so.get('custom_postex_payout_entry'):
-			record.payment_stage = 'COD settled'
-	return values
+		record.original_payment_type = 'COD'
+		record.original_cod_amount = record.cod_amount if record.get('accepted_hash') else values['cod_amount']
+		methods = order.get('payment_gateway_names') or []
+		record.original_gateways = ', '.join(methods) if isinstance(methods, list) else str(methods)
+	# Retire old derived flags without changing PostEx evidence or accounting.
+	record.financial_status = record.payment_stage = record.payment_hash = ''
+	record.cod_collected = 0
 
 
 def verify(cfg, record, so, order):
 	from .order_money import assess
 	from .customer_quality import order_warnings
 
-	values = assess(order, so)
+	values = assess(order, so, courier_only=True)
 	if values['issues']:
 		raise ReviewRequired('; '.join(values['issues']), values)
 	if not rules.revision(order):
 		raise ReviewRequired('Shopify did not supply an update timestamp.', values)
-	values = payment_lifecycle(record, so, order, values)
+	courier_baseline(record, so, order, values)
 	link(record, so)
 	for field in ('payment_type','cod_amount','currency','shopify_total','erp_total'):
 		record.set(field, values[field])
@@ -153,7 +134,7 @@ def downstream_allowed(cfg, so, outbound=False):
 	if cfg.name != so.get('custom_shopify_store') or not so.get('shopify_order_id'):
 		return False
 	record = get_record(cfg.name, so.get('shopify_order_id'))
-	if not current(record, so) or (not outbound and record.get('cod_collected')):
+	if not current(record, so) or record.payment_type != 'COD' or not outbound:
 		return False
 	owner = rules.owner(cfg.store.get('order_processing_policy'), record.payment_type, so)
 	return owner == record.processing_owner and (owner == 'Shopify' or (outbound and owner == 'Courier'))
@@ -176,15 +157,15 @@ def booking_amount(so):
 		raise ReviewRequired('Shopify pull is disabled or in dry run.')
 	if record.processing_owner != 'Courier' or rules.owner(cfg.store.get('order_processing_policy'), record.payment_type, so) != 'Courier':
 		raise ReviewRequired('Shopify or manual processing owns this order, not PostEx.')
-	if record.get('cod_collected') or record.get('payment_stage') in ('COD collected', 'COD settled') or so.get('custom_postex_status') == 'Delivered':
-		raise ReviewRequired('COD already collected or settled; do not rebook.')
-	if record.currency != 'PKR' or record.payment_type not in ('COD','Partial','Prepaid') or rules.moved(so):
+	if (so.get('custom_postex_status') in ('Delivered', 'Returned', 'Out For Return', 'Lost', 'Damage', 'Stolen')
+			or any(so.get(k) for k in ('custom_postex_payout_entry','custom_postex_settled_on','custom_postex_delivered_on'))):
+		raise ReviewRequired('PostEx movement or settlement evidence prevents rebooking.')
+	if record.currency != 'PKR' or record.payment_type != 'COD' or rules.moved(so):
 		raise ReviewRequired('Order currency, payment type or stock/billing state does not permit booking.')
 	if not so.get('shipping_address_name'):
 		raise ReviewRequired('A verified shipping address is required for PostEx.')
 	amount = Decimal(str(record.cod_amount))
 	total = Decimal(str(so.grand_total))
-	valid = {'COD':amount == total and amount > 0, 'Prepaid':amount == 0, 'Partial':0 < amount < total}
-	if not valid[record.payment_type] or Decimal(str(record.erp_total)) != total:
-		raise ReviewRequired('Invalid verified courier collection. Recheck Shopify payment.')
+	if amount != total or amount <= 0 or Decimal(str(record.erp_total)) != total:
+		raise ReviewRequired('Invalid verified courier collection. Recheck the order total.')
 	return float(amount)

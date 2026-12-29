@@ -36,7 +36,17 @@ VOID_KINDS = {"void"}
 IGNORED_KINDS = {"change", "payout", "adjustment"}
 
 
-def assess(order, so) -> dict:
+def courier_terms(order):
+	"""Use gateway identity only, never a Shopify receipt or balance."""
+	methods = _payment_texts(order, [], [])
+	allowed = {'cod', 'cash on delivery', 'cash on delivery (cod)', 'collect on delivery', 'collect on delivery (cod)'}
+	return bool(methods) and all(
+		' '.join(method.lower().replace('-', ' ').replace('_', ' ').split()) in allowed
+		for method in methods
+	)
+
+
+def assess(order, so, *, courier_only=False) -> dict:
 	"""Return the payment classification and every blocking financial issue.
 
 	Keys: ``payment_type`` (COD/Collected COD/Prepaid/Partial/Free/Unknown),
@@ -70,6 +80,17 @@ def assess(order, so) -> dict:
 	_compare_erp_components(so, components, issues)
 
 	# ------------------------------------------------------------------
+	if courier_only:
+		if order.get('cancelled_at') or order.get('refunds'):
+			_add(issues, 'Cancellation or refund requires separate reconciliation.')
+		if not courier_terms(order):
+			_add(issues, 'Expected a COD gateway. Review unknown, mixed or prepaid methods manually.')
+		if not shopify_total:
+			_add(issues, 'No positive collection amount. Review the zero-value order manually.')
+		return dict(payment_type='Unknown' if issues else 'COD',
+			cod_amount=0 if issues else _float(shopify_total), currency=currency,
+			shopify_total=_float(shopify_total), erp_total=_float(erp_total), issues=issues)
+
 	# Payments, authorizations and refunds
 	# ------------------------------------------------------------------
 	payment = _payment_state(order, currency, issues)

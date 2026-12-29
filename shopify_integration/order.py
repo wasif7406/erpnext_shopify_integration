@@ -267,12 +267,7 @@ def _locked_import(cfg, order, run, force, decision=None):
 					if record.accepted_hash not in (rules.commercial_hash(edited), rules.legacy_commercial_hash(edited)):
 						raise ReviewRequired('Shopify quantities changed. Review before applying the latest edit.')
 					order = edited
-				# REST order responses normally omit transactions, including pending COD.
-				if 'transactions' not in order or order.get('financial_status') != 'pending':
-					data = ShopifyClient(cfg, budget=_budget(run)).get(f'orders/{order_id}/transactions.json')
-					if not isinstance((data or {}).get('transactions'), list):
-						raise ReviewRequired('Shopify payment transactions unavailable.')
-					order = dict(order, transactions=data['transactions'])
+				# PostEx owns COD receipts. Never fetch Shopify payment transactions.
 				if so:
 					if run:
 						run.bump('orders_updated')
@@ -392,7 +387,7 @@ def _create_sales_order(cfg: StoreConfig, order: dict, run=None, record=None):
 	if run:
 		run.bump("orders_created")
 
-	if not record.get('cod_collected'):
+	if record.payment_type != 'COD':
 		_after_import(cfg, so, order, run=run)
 	return so, "created"
 
@@ -451,7 +446,7 @@ def refresh_existing(cfg: StoreConfig, so, order, run=None, record=None, decisio
 	if record:
 		policy.verify(cfg, record, so, order)
 		frappe.db.commit()
-		if record.get('cod_collected') or not policy.downstream_allowed(cfg, so):
+		if not policy.downstream_allowed(cfg, so):
 			return
 	_sync_cancelled_fulfilments(cfg, so, order, run=run)
 	_after_import(cfg, so, order, run=run)
@@ -871,7 +866,7 @@ def _customer_for_order(cfg: StoreConfig, company_cfg, order, run=None):
 def _status_text(order, cancelled: bool = False) -> str:
 	if cancelled or order.get("cancelled_at"):
 		return "cancelled"
-	return (order.get("financial_status") or "").strip() or (order.get("fulfillment_status") or "").strip()
+	return (order.get("fulfillment_status") or "").strip() or "open"
 
 
 def _address_name(customer, order, address_type):

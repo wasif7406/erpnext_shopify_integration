@@ -12,7 +12,7 @@ class Doc(dict):
 @pytest.mark.parametrize('policy,payment,expected', [
 	('Automatic','COD','Courier'), ('Automatic','Prepaid','Shopify'), ('Automatic','Partial','Courier'),
 	('Automatic','Free','Manual'), ('Manual','COD','Manual'), ('Courier','Prepaid','Courier'),
-	('Shopify','COD','Shopify'), ('Automatic','Unknown','Manual')])
+	('Shopify','COD','Manual'), ('Automatic','Unknown','Manual')])
 def test_ownership(policy, payment, expected):
 	assert rules.owner(policy,payment,{}) == expected
 
@@ -36,7 +36,7 @@ def test_commercial_identity():
 		assert rules.commercial_hash(order) != rules.commercial_hash(dict(order, **change))
 
 
-@pytest.mark.parametrize('payment,amount,allowed', [('Collected COD',0,False),('COD',100,True),('Prepaid',0,True),('Partial',35,True),
+@pytest.mark.parametrize('payment,amount,allowed', [('Collected COD',0,False),('COD',100,True),('Prepaid',0,False),('Partial',35,False),
 	('Partial',100,False),('Partial',0,False),('COD',0,False),('Unknown',0,False),('Free',0,False)])
 def test_booking_rechecks_collection(payment, amount, allowed):
 	with isolated_order_environment() as env:

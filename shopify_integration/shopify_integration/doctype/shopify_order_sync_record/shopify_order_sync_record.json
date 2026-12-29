@@ -188,7 +188,7 @@
   },
   {
    "fieldname": "payment_section",
-   "label": "Payment lifecycle at last verification",
+   "label": "Collection instructions — see PostEx for payments",
    "fieldtype": "Section Break",
    "read_only": 1
   },
@@ -213,18 +213,21 @@
   },
   {
    "fieldname": "financial_status",
+   "hidden": 1,
    "label": "Shopify financial status",
    "fieldtype": "Data",
    "read_only": 1
   },
   {
    "fieldname": "payment_stage",
+   "hidden": 1,
    "label": "Payment stage",
    "fieldtype": "Data",
    "read_only": 1
   },
   {
    "fieldname": "cod_collected",
+   "hidden": 1,
    "label": "Shopify confirmed paid COD",
    "fieldtype": "Check",
    "read_only": 1
